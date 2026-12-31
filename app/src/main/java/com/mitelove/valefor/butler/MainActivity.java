@@ -299,6 +299,7 @@ public class MainActivity extends Activity {
     private FrameLayout panelBody;
     private LinearLayout teamInspectPage;
     private ExecutorService avatarExecutor;
+    private ExecutorService wikiTransExecutor;
     private String teamInspectScript = "";
     private int teamInspectGen = 0;
     private String teamInspectMode = "final";
@@ -345,11 +346,17 @@ public class MainActivity extends Activity {
     private int wikiPendingLocateId = 0;
     private SharedPreferences wikiMtPrefs;
     private String officialWikiZhScript = "";
+    private String wikiZhTextScript = "";
     private static final String WIKI_DICT_REMOTE_API =
             "https://api.github.com/repos/flyk182/valefor-butler/contents/update/official_wiki_zh.js?ref=main";
     private static final String WIKI_DICT_REMOTE_URL =
             "https://raw.githubusercontent.com/flyk182/valefor-butler/main/update/official_wiki_zh.js";
     private static final String WIKI_DICT_CACHE_FILE = "wiki_official_zh.js";
+    private static final String WIKI_TEXT_REMOTE_API =
+            "https://api.github.com/repos/flyk182/valefor-butler/contents/update/wiki_zh_text.js?ref=main";
+    private static final String WIKI_TEXT_REMOTE_URL =
+            "https://raw.githubusercontent.com/flyk182/valefor-butler/main/update/wiki_zh_text.js";
+    private static final String WIKI_TEXT_CACHE_FILE = "wiki_zh_text_cache.js";
     private static final long WIKI_DICT_CHECK_INTERVAL_MS = 6L * 3600L * 1000L;
     private static final String APP_RELEASE_API =
             "https://api.github.com/repos/flyk182/valefor-butler/releases/latest";
@@ -455,6 +462,7 @@ public class MainActivity extends Activity {
         if (!assetCacheDir.exists()) assetCacheDir.mkdirs();
         cacheExecutor = Executors.newSingleThreadExecutor();
         avatarExecutor = Executors.newFixedThreadPool(2);
+        wikiTransExecutor = Executors.newFixedThreadPool(3);
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         setContentView(root);
@@ -463,6 +471,7 @@ public class MainActivity extends Activity {
         root.addView(web, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         checkWikiDictUpdateIfNeeded();
+        checkWikiTextUpdateIfNeeded();
 
         // 点面板外的游戏区域只收起面板，不把这次点击传给游戏
         outsideCatcher = new View(this);
@@ -982,17 +991,132 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
+    private boolean isValidWikiTextZhJs(String js) {
+        if (js == null) return false;
+        String s = js.trim();
+        if (!s.startsWith("window.__HLF_WIKI_ZH_TEXT__")) return false;
+        int b = s.indexOf('{');
+        int e = s.lastIndexOf('}');
+        if (b < 0 || e <= b) return false;
+        try {
+            JSONObject obj = new JSONObject(s.substring(b, e + 1));
+            JSONObject c = obj.optJSONObject("c");
+            return c != null && c.length() >= 50;
+        } catch (Exception ex) {
+            return false;
+        }
+    }
+
+    private String readCachedWikiText() {
+        try {
+            File f = new File(getFilesDir(), WIKI_TEXT_CACHE_FILE);
+            if (!f.isFile() || f.length() < 1000 || f.length() > 8L * 1024L * 1024L) return null;
+            FileInputStream in = new FileInputStream(f);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            try {
+                while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            } finally {
+                try { in.close(); } catch (Exception ignored) {}
+            }
+            String js = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+            return isValidWikiTextZhJs(js) ? js : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private String fetchWikiTextFromGitHubApi() {
+        try {
+            String body = wikiHttpGet(WIKI_TEXT_REMOTE_API);
+            if (body == null || body.isEmpty()) return null;
+            JSONObject o = new JSONObject(body);
+            String enc = o.optString("encoding", "");
+            String content = o.optString("content", "");
+            if (!content.isEmpty() && "base64".equalsIgnoreCase(enc)) {
+                byte[] data = Base64.decode(content, Base64.DEFAULT);
+                return new String(data, StandardCharsets.UTF_8);
+            }
+            if (content.startsWith("window.__HLF_WIKI_ZH_TEXT__")) return content;
+        } catch (Exception e) {
+            return null;
+        }
+        return null;
+    }
+
+    private void checkWikiTextUpdateIfNeeded() {
+        try {
+            final SharedPreferences sp = wikiMtPrefs();
+            long last = sp.getLong("text_last_check", 0L);
+            if (last > 0 && System.currentTimeMillis() - last < WIKI_DICT_CHECK_INTERVAL_MS) return;
+            if (wikiTransExecutor == null) return;
+            wikiTransExecutor.execute(new Runnable() {
+                @Override public void run() {
+                    try {
+                        String body = fetchWikiTextFromGitHubApi();
+                        if (!isValidWikiTextZhJs(body)) body = wikiHttpGet(WIKI_TEXT_REMOTE_URL);
+                        if (!isValidWikiTextZhJs(body)) return;
+                        String js = body.trim();
+                        if (!js.endsWith(";")) js = js + ";";
+                        String newHash = sha256Hex(js);
+                        if (newHash == null || newHash.isEmpty()) return;
+                        sp.edit().putLong("text_last_check", System.currentTimeMillis()).apply();
+                        File dst = new File(getFilesDir(), WIKI_TEXT_CACHE_FILE);
+                        String prevHash = sp.getString("text_remote_hash", "");
+                        if (newHash.equals(prevHash) && dst.isFile()) return;
+                        File tmp = new File(getFilesDir(), WIKI_TEXT_CACHE_FILE + ".tmp");
+                        byte[] bytes = js.getBytes(StandardCharsets.UTF_8);
+                        FileOutputStream fos = new FileOutputStream(tmp);
+                        try {
+                            fos.write(bytes);
+                        } finally {
+                            try { fos.close(); } catch (Exception ignored) {}
+                        }
+                        if (dst.exists()) dst.delete();
+                        if (!tmp.renameTo(dst)) {
+                            FileOutputStream out2 = new FileOutputStream(dst);
+                            try {
+                                out2.write(bytes);
+                            } finally {
+                                try { out2.close(); } catch (Exception ignored) {}
+                            }
+                            tmp.delete();
+                        }
+                        sp.edit().putString("text_remote_hash", newHash).apply();
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                loadScripts();
+                                if (web != null && wikiZhTextScript != null && !wikiZhTextScript.isEmpty()) {
+                                    try { web.evaluateJavascript(wikiZhTextScript, null); } catch (Exception ignored) {}
+                                }
+                                appendLog("INFO", "游戏百科离线中文数据已更新");
+                                if (isWikiPageVisible()) {
+                                    wikiCache.clear();
+                                    requestWikiList(wikiActiveKind, true);
+                                }
+                            }
+                        });
+                    } catch (Exception ignored) {}
+                }
+            });
+        } catch (Exception ignored) {}
+    }
+
     private void loadScripts() {
-        String[] files = {"hlf_hook.js", "hlf_helpers.js", "hlf_mobile_ext.js", "team_inspect.js", "official_wiki_zh.js", "game_wiki.js", "hlf_orchestrator.js"};
+        String[] files = {"hlf_hook.js", "hlf_helpers.js", "hlf_mobile_ext.js", "team_inspect.js", "official_wiki_zh.js", "wiki_zh_text.js", "game_wiki.js", "hlf_orchestrator.js"};
         scriptBodies.clear();
         officialWikiZhScript = "";
+        wikiZhTextScript = "";
         StringBuilder sb = new StringBuilder();
         sb.append("<script>\n").append(JS_ERROR_HOOK).append("\n</script>\n");
         for (String f : files) {
             try {
                 String js = null;
                 boolean isOfficialDict = "official_wiki_zh.js".equals(f);
+                boolean isWikiText = "wiki_zh_text.js".equals(f);
                 if (isOfficialDict) js = readCachedWikiDict();
+                else if (isWikiText) js = readCachedWikiText();
                 if (js == null) {
                     InputStream in = getAssets().open(f);
                     ByteArrayOutputStream bos = new ByteArrayOutputStream();
@@ -1004,6 +1128,7 @@ public class MainActivity extends Activity {
                 }
                 js = js.replace("</script", "<\\/script");
                 if (isOfficialDict) officialWikiZhScript = js;
+                else if (isWikiText) wikiZhTextScript = js;
                 scriptBodies.add(js);
                 // 每个脚本单独一个 <script> 标签，任何一个文件出错都不会阻断后面的脚本。
                 sb.append("<script>\n").append(js).append("\n</script>\n");
@@ -7427,6 +7552,15 @@ public class MainActivity extends Activity {
     }
 
     private Bitmap downloadTeamAvatar(String url, String referer) {
+        Bitmap bmp = downloadTeamAvatarAttempt(url, referer);
+        if (bmp == null && referer != null && !referer.isEmpty()) {
+            // 有些 CDN 对不匹配的 Referer 直接返回 403，去掉 Referer 再试一次。
+            bmp = downloadTeamAvatarAttempt(url, null);
+        }
+        return bmp;
+    }
+
+    private Bitmap downloadTeamAvatarAttempt(String url, String referer) {
         HttpURLConnection conn = null;
         File tmp = null;
         try {
@@ -8468,12 +8602,12 @@ public class MainActivity extends Activity {
                 need.add(t);
             }
         }
-        if (need.isEmpty()) return;
-        try {
-            avatarExecutor.execute(new Runnable() {
-                @Override public void run() {
-                    for (int i = 0; i < need.size(); i++) {
-                        final WikiTransTarget t = need.get(i);
+        if (need.isEmpty() || wikiTransExecutor == null) return;
+        for (int i = 0; i < need.size(); i++) {
+            final WikiTransTarget t = need.get(i);
+            try {
+                wikiTransExecutor.execute(new Runnable() {
+                    @Override public void run() {
                         String zh = wikiTranslateLookup(t.source);
                         if (zh == null) {
                             zh = translateWikiTextOnline(t.source);
@@ -8482,7 +8616,7 @@ public class MainActivity extends Activity {
                                 wikiTranslateStore(t.source, zh);
                             }
                         }
-                        if (zh == null || zh.trim().isEmpty()) continue;
+                        if (zh == null || zh.trim().isEmpty()) return;
                         final String finalZh = zh;
                         runOnUiThread(new Runnable() {
                             @Override public void run() {
@@ -8491,9 +8625,9 @@ public class MainActivity extends Activity {
                             }
                         });
                     }
-                }
-            });
-        } catch (Exception ignored) {}
+                });
+            } catch (Exception ignored) {}
+        }
     }
 
     private TextView addWikiDetailText(LinearLayout box, String text, int size, int color, int topPad,
