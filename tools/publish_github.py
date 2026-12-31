@@ -129,26 +129,30 @@ def ensure_release(token: str, tag: str, version: str, notes: str) -> dict:
 
 
 def update_dict(token: str) -> None:
-    local = ROOT / "update" / "official_wiki_zh.js"
-    if not local.is_file():
-        raise SystemExit("缺少词库文件：%s" % local)
-    url = "%s/repos/%s/%s/contents/update/official_wiki_zh.js" % (API, OWNER, REPO)
-    sha = None
-    try:
-        cur = request("GET", url + "?ref=" + BRANCH, token)
-        sha = cur.get("sha") if isinstance(cur, dict) else None
-    except Exception as e:
-        if "HTTP 404" not in str(e):
-            raise
-    payload = {
-        "content": base64.b64encode(local.read_bytes()).decode("ascii"),
-        "message": "Update wiki dictionary",
-        "branch": BRANCH,
-    }
-    if sha:
-        payload["sha"] = sha
-    request("PUT", url, token, payload)
-    print("已更新线上词库 update/official_wiki_zh.js")
+    for rel in ("update/official_wiki_zh.js", "update/wiki_zh_text.js"):
+        local = ROOT / rel
+        if not local.is_file():
+            if rel.endswith("wiki_zh_text.js"):
+                print("跳过不存在的词库文件：%s" % local)
+                continue
+            raise SystemExit("缺少词库文件：%s" % local)
+        url = "%s/repos/%s/%s/contents/%s" % (API, OWNER, REPO, rel)
+        sha = None
+        try:
+            cur = request("GET", url + "?ref=" + BRANCH, token)
+            sha = cur.get("sha") if isinstance(cur, dict) else None
+        except Exception as e:
+            if "HTTP 404" not in str(e):
+                raise
+        payload = {
+            "content": base64.b64encode(local.read_bytes()).decode("ascii"),
+            "message": "Update " + local.name,
+            "branch": BRANCH,
+        }
+        if sha:
+            payload["sha"] = sha
+        request("PUT", url, token, payload)
+        print("已更新线上词库 %s" % rel)
 
 
 def main() -> None:
