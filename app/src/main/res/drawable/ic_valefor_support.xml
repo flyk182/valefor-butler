@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="28dp"
+    android:height="28dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 暗夜战徽 · 盾牌与交叉双剑 -->
+    <path
+        android:pathData="M12,2.2 L19.2,5 V11.2 C19.2,15.6 16.2,19.1 12,21.4 C7.8,19.1 4.8,15.6 4.8,11.2 V5 Z"
+        android:fillColor="#00000000"
+        android:strokeColor="#E6EDF7"
+        android:strokeWidth="1.35"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M8.4,8.4 L15.6,16.2 M15.6,8.4 L8.4,16.2"
+        android:fillColor="#00000000"
+        android:strokeColor="#D9AB5C"
+        android:strokeWidth="1.35"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M7.4,9.4 L9.4,7.4 M16.6,9.4 L14.6,7.4"
+        android:fillColor="#00000000"
+        android:strokeColor="#D9AB5C"
+        android:strokeWidth="1.1"
+        android:strokeLineCap="round" />
+</vector>
