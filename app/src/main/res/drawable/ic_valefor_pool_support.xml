@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="28dp"
+    android:height="28dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 回廊支援 · 双环与汇聚箭头 -->
+    <path
+        android:pathData="M12,2.8 A9.2,9.2 0 1,1 11.99,2.8"
+        android:fillColor="#00000000"
+        android:strokeColor="#E6EDF7"
+        android:strokeWidth="1.35"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M7.4,9.2 L5.8,11.8 L7.4,14.4 M16.6,9.2 L18.2,11.8 L16.6,14.4"
+        android:fillColor="#00000000"
+        android:strokeColor="#E6EDF7"
+        android:strokeWidth="1.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M12,9.6 L14.4,12 L12,14.4 L9.6,12 Z"
+        android:fillColor="#D9AB5C"
+        android:strokeColor="#00000000" />
+    <path
+        android:pathData="M6.6,6.4 L8.4,7.5 M17.4,6.4 L15.6,7.5"
+        android:fillColor="#00000000"
+        android:strokeColor="#D9AB5C"
+        android:strokeWidth="1.15"
+        android:strokeLineCap="round" />
+</vector>
