@@ -81,10 +81,12 @@ window.__hlfTeamInspectQuery = function(){
       return null;
     }
     var iconResolverReady = false;
-    var iconRemoteBuilder = null;
+    var iconResolve = null;
     var iconHostBase = '';
     var iconManifest = null;
     var iconLoaderRef = null;
+    // 与 game_wiki.js 保持一致：优先用 AssetLoader 的 manifest 把资源相对路径
+    // 转成实际的 MD5/远端地址；只拼 host + 原始路径在热更资源上会 404。
     function initIconResolver() {
       if (iconResolverReady) return;
       try {
@@ -93,13 +95,13 @@ window.__hlfTeamInspectQuery = function(){
         var loader = (S && SC) ? S[SC.ASSET_LOADER] : null;
         if (!loader) {
           var AL = getMod('AssetLoader');
-          loader = (AL && (AL.instance || AL._instance)) || AL;
+          loader = (AL && (AL.instance || (typeof AL.getInstance === 'function' ? AL.getInstance() : null) || AL._instance)) || AL;
         }
         if (!loader && S) {
           for (var k in S) {
             try {
               var v = S[k];
-              if (v && typeof v.getHostUrl === 'function' && (v._manifest || v._loader)) { loader = v; break; }
+              if (v && typeof v.getHostUrl === 'function' && (v._manifest || (v._loader && v._loader._manifest) || v._loader)) { loader = v; break; }
             } catch(e) {}
           }
         }
@@ -107,46 +109,140 @@ window.__hlfTeamInspectQuery = function(){
         var host = '';
         try { host = String(loader.getHostUrl() || ''); } catch(e) {}
         if (!host) { try { host = String(loader._hostUrl || loader.hostUrl || ''); } catch(e) {} }
+        host = String(host || '').replace(/\/+$/, '');
         if (!host) return;
-        iconHostBase = String(host).replace(/\/+$/, '');
+        iconHostBase = host;
         iconLoaderRef = loader;
-        try { iconManifest = loader._manifest || (loader._loader && loader._loader._manifest) || null; } catch(e) { iconManifest = null; }
         var webLoader = loader._loader || loader;
-        var RC = getMod('ResourceConstants');
-        var prefix = (RC && RC.ICON && RC.ICON.CHARACTER) ? String(RC.ICON.CHARACTER) : 'image/character/icon/';
-        iconRemoteBuilder = function(rel) {
+        try { iconManifest = loader._manifest || (loader._loader && loader._loader._manifest) || null; } catch(e) { iconManifest = null; }
+        var AssetCommonUtils = getMod('AssetCommonUtils');
+        function ensurePng(p) {
+          return /\.(png|jpg|jpeg|webp)(\?.*)?$/i.test(p) ? p : p + '.png';
+        }
+        function manifestMeta(clean, fullKey) {
+          if (!iconManifest) return null;
+          try {
+            if (typeof iconManifest.getManifestData === 'function') {
+              var m = iconManifest.getManifestData(clean) || iconManifest.getManifestData(fullKey);
+              if (m) return m;
+            }
+          } catch(e) {}
+          try {
+            if (iconManifest.assets) return iconManifest.assets[clean] || iconManifest.assets[fullKey] || null;
+          } catch(e) {}
+          return null;
+        }
+        function convertMeta(meta) {
+          if (!meta) return '';
+          try {
+            if (loader && loader._loader && typeof loader._loader._convertToMD5Asset === 'function') {
+              var r1 = loader._loader._convertToMD5Asset(meta);
+              if (r1) return String(r1);
+            }
+          } catch(e) {}
+          try {
+            if (loader && typeof loader._convertToMD5Asset === 'function') {
+              var r2 = loader._convertToMD5Asset(meta);
+              if (r2) return String(r2);
+            }
+          } catch(e) {}
+          try {
+            if (AssetCommonUtils && typeof AssetCommonUtils.convertMD5Path === 'function') {
+              var r3 = AssetCommonUtils.convertMD5Path(meta);
+              if (r3) return String(r3);
+            }
+          } catch(e) {}
+          try {
+            var name = meta.name || meta.path || meta.url || meta.file || '';
+            if (name) return String(name);
+          } catch(e) {}
+          return '';
+        }
+        function resolveRel(rel) {
           if (!rel) return '';
-          var h = host;
-          if (h.charAt(h.length - 1) !== '/') h += '/';
+          var clean = ensurePng(String(rel).replace(/^\/+/, ''));
+          var fullKey = host + '/' + clean;
+          var meta = manifestMeta(clean, fullKey);
+          if (meta) {
+            var md5Rel = convertMeta(meta);
+            if (md5Rel && /^https?:\/\//i.test(md5Rel)) return md5Rel;
+            if (md5Rel) return host + '/' + String(md5Rel).replace(/^\/+/, '');
+          }
           try {
-            if (typeof webLoader._convertToMD5Path === 'function' && typeof webLoader._makeRemoteUrl === 'function') {
-              var md5Path = webLoader._convertToMD5Path(h + rel);
-              if (md5Path) return String(webLoader._makeRemoteUrl(md5Path));
+            if (webLoader && typeof webLoader._convertToMD5Path === 'function'
+                && typeof webLoader._makeRemoteUrl === 'function') {
+              var md5Path = webLoader._convertToMD5Path(fullKey);
+              if (md5Path) {
+                var u = webLoader._makeRemoteUrl(md5Path);
+                if (u && /^https?:\/\//i.test(String(u))) return String(u);
+              }
             }
           } catch(e) {}
           try {
-            if (typeof loader.getAssetUrl === 'function') {
-              var u = loader.getAssetUrl(rel);
-              if (u && /^https?:\/\//i.test(String(u))) return String(u);
+            if (loader && typeof loader.getAssetUrl === 'function') {
+              var u2 = loader.getAssetUrl(clean) || loader.getAssetUrl(fullKey);
+              if (u2 && /^https?:\/\//i.test(String(u2))) return String(u2);
             }
           } catch(e) {}
-          return h + rel;
-        };
-        initIconResolver._prefix = prefix;
-        if (iconRemoteBuilder) iconResolverReady = true;
+          return host + '/' + clean;
+        }
+        iconResolve = resolveRel;
+        try {
+          var RC = getMod('ResourceConstants');
+          initIconResolver._prefix = (RC && RC.ICON && RC.ICON.CHARACTER) ? String(RC.ICON.CHARACTER) : 'image/character/icon/';
+        } catch(e) {
+          initIconResolver._prefix = 'image/character/icon/';
+        }
+        iconResolverReady = true;
       } catch(e) {}
     }
+    function validCharId(v) {
+      if (v === undefined || v === null) return '';
+      var s = String(v).trim();
+      if (!s || s === '0' || s === 'null' || s === 'undefined' || s === 'NaN') return '';
+      return s;
+    }
     function getCharacterId(c) {
-      try { var a = c.userData && c.userData.getCharacterId && c.userData.getCharacterId(); if (a != null && a !== '') return String(a); } catch(e) {}
-      try { var b = c.mainMaster && c.mainMaster.getCharacterId && c.mainMaster.getCharacterId(); if (b != null && b !== '') return String(b); } catch(e) {}
-      try { if (c.userData && c.userData.characterId != null) return String(c.userData.characterId); } catch(e) {}
+      var v = '';
+      try { v = validCharId(c.userData && c.userData.getCharacterId && c.userData.getCharacterId()); } catch(e) {}
+      if (v) return v;
+      try { v = validCharId(c.mainMaster && c.mainMaster.getCharacterId && c.mainMaster.getCharacterId()); } catch(e) {}
+      if (v) return v;
+      try { v = validCharId(c.mainMaster && c.mainMaster.characterId); } catch(e) {}
+      if (v) return v;
+      try { v = validCharId(c.userData && c.userData.characterId); } catch(e) {}
+      if (v) return v;
+      try { v = validCharId(c.characterId); } catch(e) {}
+      if (v) return v;
+      // 兜底：直接用角色名去 Master 表匹配 characterId（编队模型个别对象没有 userData）
+      try {
+        var nm = '';
+        try { nm = String(c.mainMaster && c.mainMaster.getName ? c.mainMaster.getName() : '').trim(); } catch(e) {}
+        if (!nm) { try { nm = String(c.getName ? c.getName() : '').trim(); } catch(e) {} }
+        if (nm) {
+          var S = getMod('Singleton');
+          var SC = getMod('SingletonConst');
+          var dao = (S && SC) ? S[SC.DAO] : null;
+          var masters = dao && dao.CharacterMainMasters ? dao.CharacterMainMasters : [];
+          for (var i=0; i<masters.length; i++) {
+            var cm = masters[i];
+            if (!cm) continue;
+            var n2 = '';
+            try { n2 = String(cm.getName ? cm.getName() : '').trim(); } catch(e) {}
+            if (n2 && n2 === nm) {
+              var cid = validCharId(cm.getCharacterId ? cm.getCharacterId() : cm.characterId);
+              if (cid) return cid;
+            }
+          }
+        }
+      } catch(e) {}
       return '';
     }
     function resolveCharacterIconUrls(charId) {
       var out = [];
       if (!charId) return out;
       initIconResolver();
-      if (!iconRemoteBuilder) return out;
+      if (!iconResolve) return out;
       var prefixes = [];
       try { if (initIconResolver._prefix) prefixes.push(initIconResolver._prefix); } catch(e) {}
       prefixes.push('image/character/icon/');
@@ -156,9 +252,14 @@ window.__hlfTeamInspectQuery = function(){
         if (p && p.charAt(p.length - 1) !== '/') p += '/';
         var rel = p + charId + '.png';
         var u = '';
-        try { u = iconRemoteBuilder(rel); } catch(e) {}
+        try { u = iconResolve(rel); } catch(e) {}
         if (u && /^https?:\/\//i.test(u) && out.indexOf(u) < 0) out.push(u);
       }
+      // 最后补一个非 MD5 的原始地址；若 manifest 解析有误，Java 端还会按顺序尝试它。
+      try {
+        var plain = iconHostBase + '/image/character/icon/' + charId + '.png';
+        if (/^https?:\/\//i.test(plain) && out.indexOf(plain) < 0) out.push(plain);
+      } catch(e) {}
       return out;
     }
 
