@@ -586,7 +586,7 @@
         for (var i = 0; i < arr.length; i++) {
           if (arr[i].name === nm && arr[i].description === ds) return;
         }
-        arr.push({ kind: kindLabel, name: nm, description: ds });
+        arr.push({ kind: kindLabel, name: nm, rawName: String(obj.name).trim(), description: ds });
       }
       function collectProfiles(bio, rows, idGetter, fallbackTitle, bioTitle) {
         var profiles = [];
@@ -696,6 +696,41 @@
           }
         } catch (e) {}
         var bioCRaw = String(safeCall(mmC, 'getText', '') || '').trim();
+        var profilesC = collectProfiles(bioCRaw, dao.CharacterTextMasters, 'getCharacterId', '角色台词', '角色简介');
+        var descC = zhText(bioCRaw);
+        // 日服 Master 只有日文。优先套用内置中文 Wiki 的角色简介/技能文本（按 gameId 精确对应），
+        // 这样日服详情不用等联网机翻，也不会因为翻译接口超时一直停在日文。
+        try {
+          var zhTextDb = window.__HLF_WIKI_ZH_TEXT__;
+          var cEntry = (zhTextDb && zhTextDb.c) ? zhTextDb.c[String(numId)] : null;
+          if (cEntry) {
+            if (cEntry.d) {
+              descC = cEntry.d;
+              if (profilesC.length > 0 && profilesC[0] && profilesC[0].title === '角色简介') {
+                profilesC[0].text = cEntry.d;
+              } else {
+                profilesC.unshift({ title: '角色简介', text: cEntry.d });
+              }
+            }
+            var passiveIdx = 0;
+            for (var ski = 0; ski < skillsC.length; ski++) {
+              var sk = skillsC[ski];
+              if (!sk) continue;
+              if (sk.kind === '普通攻击' && cEntry.n) {
+                sk.description = cEntry.n;
+              } else if (sk.kind === '被动') {
+                if (cEntry.p && passiveIdx < cEntry.p.length && cEntry.p[passiveIdx]) {
+                  sk.description = cEntry.p[passiveIdx];
+                }
+                passiveIdx++;
+              } else if (cEntry.s) {
+                var hitZh = cEntry.s[sk.name];
+                if (!hitZh && sk.rawName) hitZh = cEntry.s[sk.rawName];
+                if (hitZh) sk.description = hitZh;
+              }
+            }
+          }
+        } catch (e) {}
         var cnameDetailRaw = String(safeCall(mmC, 'getName', '') || ('魂友 #' + numId));
         var attrC = Number(safeCall(mmC, 'getAttribute', 0));
         var statusC = Number(safeCall(mmC, 'getStatusType', 0));
@@ -718,8 +753,8 @@
           stats: statsOf(modelC),
           isMaxPreview: !ownedModelC && Boolean(modelC),
           skills: skillsC,
-          profiles: collectProfiles(bioCRaw, dao.CharacterTextMasters, 'getCharacterId', '角色台词', '角色简介'),
-          description: zhText(bioCRaw)
+          profiles: profilesC,
+          description: descC
         });
       }
 
