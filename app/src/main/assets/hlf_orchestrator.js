@@ -663,7 +663,9 @@
     return false;
   }
 
-  async function recoverToRaidList(reason) {
+  async function recoverToRaidList(reason, opts) {
+    opts = opts || {};
+    const teamIsReady = !!opts.teamIsReady;
     const deadline = Date.now() + 180000;
     let lastNote = '';
     log('界面归位（' + reason + '）→ 目标：团体战救援列表', 'WARN');
@@ -678,7 +680,24 @@
       let st = 'other';
       try { st = UI.screen(); } catch (e) { st = 'other'; }
       noteScreen(st);
-      if (st === 'list') return true;
+      if (st === 'list') return 'list';
+      if (st === 'team') {
+        // 参战/确认弹窗转场较慢时，归位途中可能已经落到编队页。
+        // 团体战支援里这说明房间已经进成功，不能退回列表丢掉房间，交回主流程直接点「出击」。
+        if (teamIsReady) {
+          log('界面归位途中已到编队页 → 交回主流程继续出击', 'OK');
+          return 'team';
+        }
+        let r = 'err';
+        try { r = UI.clickText('^\\s*もどる\\s*$|^\\s*戻る\\s*$|^\\s*返\\s*回\\s*$'); } catch (e) { r = 'err'; }
+        const teamNote = 'team/返回:' + r;
+        if (teamNote !== lastNote) {
+          lastNote = teamNote;
+          log('界面归位：编队页 → 点「返回」回团体战救援列表：' + r, 'WARN');
+        }
+        await sleep(700);
+        continue;
+      }
       if (st === 'result' || st === 'score' || st === 'loot' || st === 'ended' ||
           st === 'reward_warn' || st === 'info' || st === 'full' || st === 'join_fail' ||
           st === 'error' || st === 'confirm') {
@@ -1180,7 +1199,7 @@
           await sleep(600);
           continue;
         }
-        if (!(await recoverToRaidList('当前界面 ' + st))) {
+        if (!(await recoverToRaidList('当前界面 ' + st, { teamIsReady: true }))) {
           throw new Error('无法回到团体战救援列表');
         }
         continue;
@@ -1347,7 +1366,7 @@
         try { cr = UI.tapConfirm(); } catch (e) { cr = 'err'; }
         log('出击确认：点「决定」→ ' + cr);
         after = await waitForScreenSet(['team', 'summon', 'rp', 'ended', 'full', 'join_fail',
-          'reward_warn', 'score', 'result', 'loot'], 4000);
+          'reward_warn', 'score', 'result', 'loot'], 8000);
         noteScreen(after);
         if (after === 'score' || after === 'result' || after === 'loot') continue;
         if (after === 'ended' || after === 'full' || after === 'join_fail' || after === 'reward_warn' || after === 'info' || after === 'error') {
