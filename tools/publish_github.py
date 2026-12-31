@@ -72,10 +72,10 @@ def request(method: str, url: str, token: str, payload=None, timeout: float = 60
     raise RuntimeError("GitHub API %s %s 失败：%s" % (method, url, last))
 
 
-def upload_asset(token: str, upload_url: str, file_path: Path, timeout: float = 600):
+def upload_asset(token: str, upload_url: str, file_path: Path, asset_name: str | None = None, timeout: float = 600):
     import http.client
 
-    name = urllib.parse.quote(file_path.name)
+    name = urllib.parse.quote(asset_name or file_path.name)
     parsed = urllib.parse.urlparse(upload_url)
     base = upload_url.split("{", 1)[0]
     url = base + ("&" if "?" in base else "?") + "name=" + name
@@ -178,12 +178,13 @@ def main() -> None:
     if not rid or not upload_url:
         raise SystemExit("创建发行版失败：%s" % rel)
     existing = {str(a.get("name")) for a in (rel.get("assets") or []) if isinstance(a, dict)}
-    if apk.name in existing:
-        print("发行版已存在同名附件，跳过上传：%s" % apk.name)
+    asset_name = apk.name if apk.name.isascii() else "ValeforButler-%s.apk" % version
+    if asset_name in existing:
+        print("发行版已存在同名附件，跳过上传：%s" % asset_name)
     else:
         print("上传 %s（%.2f MB）..." % (apk.name, apk.stat().st_size / 1048576.0))
-        asset = upload_asset(token, upload_url, apk)
-        print("附件：%s" % (asset.get("browser_download_url") or asset.get("name") or apk.name))
+        asset = upload_asset(token, upload_url, apk, asset_name)
+        print("附件：%s" % (asset.get("browser_download_url") or asset.get("name") or asset_name))
     print("发行版页面：https://github.com/%s/%s/releases/tag/%s" % (OWNER, REPO, tag))
 
 
