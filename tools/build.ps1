@@ -28,7 +28,7 @@ $DexDir = Join-Path $Build 'dex'
 $Keystore = Join-Path $PSScriptRoot 'valefor-butler.keystore'
 $BaseApk = Join-Path $Build 'base.apk'
 $AlignedApk = Join-Path $Build 'aligned.apk'
-$OutApk = Join-Path $ProjectRoot 'ValeforButler-0.10.22.apk'
+$OutApk = Join-Path $ProjectRoot 'ValeforButler-0.10.25.apk'
 
 function Run-Step {
     param([string]$Name, [scriptblock]$Cmd)
@@ -51,7 +51,7 @@ Run-Step 'aapt2 compile resources' {
 }
 
 Run-Step 'aapt2 link' {
-    & $aapt2 link -o $BaseApk -I $AndroidJar --manifest $Manifest -R (Join-Path $Build 'res.zip') -A $Assets --java $Gen --min-sdk-version 24 --target-sdk-version 34 --version-code 34 --version-name 0.10.22 --auto-add-overlay
+    & $aapt2 link -o $BaseApk -I $AndroidJar --manifest $Manifest -R (Join-Path $Build 'res.zip') -A $Assets --java $Gen --min-sdk-version 24 --target-sdk-version 34 --version-code 37 --version-name 0.10.25 --auto-add-overlay
 }
 
 $RJava = Join-Path $Gen 'com\mitelove\valefor\butler\R.java'
