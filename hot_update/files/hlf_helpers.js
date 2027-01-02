@@ -1186,7 +1186,7 @@
         const d = c._data;
         if (d.isEnableJoin === false || d.isRetired || d.isEntry) continue;
         const n = Number(d.entryCount);
-        if (!isFinite(n)) continue;
+        if (!isFinite(n) || n <= 0) continue;
         const room = {
           entryCount: n,
           raidCd: String(d.raidCd || ''),
@@ -1392,6 +1392,16 @@
           if (raw !== '') cost = parseInt(raw, 10);
         }
         const rc = (d.raidCd === null || d.raidCd === undefined) ? '' : String(d.raidCd);
+        let hpPct = null, curHp = null, maxHp = null;
+        try {
+          const cur = Number(d.currentHp);
+          const mx = Number(d.maxHp);
+          if (isFinite(cur) && isFinite(mx) && mx > 0) {
+            curHp = cur;
+            maxHp = mx;
+            hpPct = Math.max(0, Math.min(100, cur / mx * 100));
+          }
+        } catch (e) {}
         out.push({
           raidCd: rc,
           entryCount: Number(d.entryCount || 0),
@@ -1399,7 +1409,10 @@
           cost: cost,
           enabled: d.isEnableJoin !== false && !d.isEntry,
           isFriend: !!d.isFriendRescue,
-          isGuild: !!d.isGuildRescue
+          isGuild: !!d.isGuildRescue,
+          hpPct: hpPct,
+          currentHp: curHp,
+          maxHp: maxHp
         });
       }
       return out;
