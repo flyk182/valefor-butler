@@ -1110,6 +1110,14 @@
     let reconnectResumePending = !!cfg._resumeAfterReconnect;
     let reconnectResumeAttempts = 0;
     const tag = extraMode ? 'EXTRA支援' : (poolMode ? '无限池支援' : '团体战支援');
+    const maxRounds = Math.max(0, Math.floor(Number(cfg.maxRounds) || 0));
+    const reachedRoundLimit = function () {
+      if (maxRounds > 0 && state.rounds >= maxRounds) {
+        log(tag + '：达到本次场数上限 ' + maxRounds + ' 场，停止', 'OK');
+        return true;
+      }
+      return false;
+    };
     const switchToExtra = async function (reason) {
       if (extraMode) return true;
       if (!fallbackExtra) return false;
@@ -1177,6 +1185,7 @@
 
     while (true) {
       checkStop();
+      if (reachedRoundLimit()) return;
       let st = UI.screen();
       noteScreen(st);
       if (st === 'resume') {
@@ -1194,6 +1203,7 @@
           state.rounds++;
           log(`完成第 ${state.rounds} 轮（已回到团体战救援列表）`, 'OK');
           status({ rounds: state.rounds });
+          if (reachedRoundLimit()) return;
         }
         continue;
       }
@@ -1247,6 +1257,7 @@
             state.rounds++;
             log(`完成第 ${state.rounds} 轮（已回到团体战救援列表）`, 'OK');
             status({ rounds: state.rounds });
+            if (reachedRoundLimit()) return;
           }
           continue;
         }
@@ -1494,12 +1505,14 @@
         state.rounds++;
         log(`完成第 ${state.rounds} 轮（已回到团体战救援列表）`, 'OK');
         status({ rounds: state.rounds });
+        if (reachedRoundLimit()) return;
         continue;
       }
       if (await handleResultToRaidList(180000, !poolMode)) {
         state.rounds++;
         log(`完成第 ${state.rounds} 轮（已回到团体战救援列表）`, 'OK');
         status({ rounds: state.rounds });
+        if (reachedRoundLimit()) return;
         continue;
       }
     }
