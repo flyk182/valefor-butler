@@ -346,14 +346,14 @@
 
   // ---------------- 执行器 ----------------
   var STEP_DEFS = [
-    { id: 'expedition', title: '探索收菜+再次探索', desc: '红点检测 → 全部回收 → 催加载并再次探索' },
-    { id: 'guild', title: '公会全部应援', desc: '公会入口 → 全部应援（已置灰自动跳过）' },
-    { id: 'vip', title: 'VIP 每日/每月奖励', desc: '按红点判断，领取每日与每月奖励' },
+    { id: 'expedition', title: '探索收菜+再次探索', desc: '只读预检（常规/活动两类）；有可回收队伍才进探索页' },
+    { id: 'guild', title: '公会全部应援', desc: '只读预检；未完成才进公会页点「全部应援」' },
+    { id: 'vip', title: 'VIP 每日/每月奖励', desc: '只读预检；每日/每月可领时才进 VIP 页领取' },
     { id: 'quiz', title: '猜谜（每日一次）', desc: '读取题目答案，点正确选项并领奖' },
-    { id: 'ortoh', title: '喂养欧特', desc: '汉堡/啤酒智能选择；满级自动领取并续种原道具' },
-    { id: 'practice', title: '每日练习室', desc: '每日一键跳过 → 挑战 → 关闭结算' },
-    { id: 'shop', title: '商店清理', desc: '金币商店购买全部；特别页只领免费原神石' },
-    { id: 'raid', title: '团体战支援清 RP', desc: '按游戏内当前筛选逐房参战，不喝药，RP 不足结束' },
+    { id: 'ortoh', title: '喂养欧特', desc: '只读预检；未完成才进欧特页喂养/领取/续种' },
+    { id: 'practice', title: '每日练习室', desc: '只读预检；未完成才进关卡TOP点每日一键跳过' },
+    { id: 'shop', title: '商店清理', desc: '只读预检；未完成才进商店买金币商品 + 免费原神石' },
+    { id: 'raid', title: '团体战支援（每日1只）', desc: '只读预检每日任务；未完成打完 1 只 Boss 即停' },
     { id: 'mission', title: '任务领取全部', desc: '反复「领取全部」直到置灰，含 50 原神石' }
   ];
 
@@ -514,6 +514,418 @@
       return 1;
     }
 
+    // ---------------- 只读服务预检 ----------------
+    // 只读游戏内部数据，不改游戏数据；未确认/异常一律返回 null，回退原界面流程。
+    function probeService(key) {
+      var S = reqModule('Singleton');
+      var C = reqModule('SingletonConst');
+      if (!S || !C) return null;
+      var k = C[key];
+      return (k !== undefined && k !== null) ? S[k] : null;
+    }
+    function probeCall(fn, ctx, args) {
+      args = args || [];
+      return new Promise(function (resolve, reject) {
+        try {
+          fn.apply(ctx, args.concat([function () {
+            var vals = Array.prototype.slice.call(arguments);
+            resolve(vals.length <= 1 ? vals[0] : vals);
+          }]));
+        } catch (e) { reject(e); }
+      });
+    }
+    function probeExplicitError(r) {
+      if (r === false || r === null || r === undefined) return true;
+      if (typeof r !== 'object') return false;
+      if (r.ok === false || r.success === false || r.result === false) return true;
+      if (r.error || r.err) return true;
+      if (r.errorCode !== null && r.errorCode !== undefined && String(r.errorCode).trim() !== '' && Number(r.errorCode) !== 0) return true;
+      if (r.errStatus !== null && r.errStatus !== undefined && Number(r.errStatus) !== 0) return true;
+      return false;
+    }
+    function probeWait(p, ms, label) {
+      return new Promise(function (resolve, reject) {
+        var done = false;
+        var timer = setTimeout(function () {
+          if (done) return;
+          done = true;
+          clearInterval(stopper);
+          reject(new Error(label + '超时'));
+        }, ms || 18000);
+        var stopper = setInterval(function () {
+          if (done) return;
+          try { H.checkStop(); } catch (e) {
+            done = true;
+            clearTimeout(timer);
+            clearInterval(stopper);
+            reject(e);
+          }
+        }, 220);
+        Promise.resolve(p).then(function (v) {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          clearInterval(stopper);
+          resolve(v);
+        }, function (e) {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          clearInterval(stopper);
+          reject(e);
+        });
+      });
+    }
+    async function runProbe(label, fn, timeout) {
+      try {
+        var res = await probeWait(Promise.resolve().then(fn), timeout || 18000, label + '只读预检');
+        if (!res || !res.ok) {
+          H.log(label + '只读预检未确认（' + ((res && res.reason) || 'no_result') + '），改走界面核对', 'WARN');
+          return null;
+        }
+        return res;
+      } catch (e) {
+        if (String(e && e.message || e) === '__STOP__') throw e;
+        H.log(label + '只读预检异常，改走界面核对：' + (e && e.message ? e.message : String(e)), 'WARN');
+        return null;
+      }
+    }
+
+    async function probeExpedition() {
+      var S = reqModule('Singleton');
+      var C = reqModule('SingletonConst');
+      var EU = reqModule('ExpeditionUtils');
+      if (!S || !C || !EU || typeof EU.getUserExpeditions !== 'function' || typeof EU.getUserEventExpeditions !== 'function') {
+        return { ok: false, reason: 'module_missing' };
+      }
+      var es = probeService('SERVICE_EXPEDITION');
+      if (!es || typeof es.getUserData !== 'function') return { ok: false, reason: 'expedition_service_missing' };
+      try {
+        var GC = reqModule('GameConst');
+        var FL = reqModule('FunctionLockUtils');
+        var fid = GC && GC.FUNCTION_ID ? GC.FUNCTION_ID.EXPEDITION : null;
+        if (fid != null && FL && typeof FL.isLocked === 'function' && FL.isLocked(fid)) {
+          return { ok: true, locked: true, normalTotal: 0, normalReceivable: 0, eventTotal: 0, eventReceivable: 0, allDone: true };
+        }
+      } catch (e) {}
+      var r = await probeCall(es.getUserData, es);
+      if (probeExplicitError(r)) return { ok: false, reason: 'expedition_data_unconfirmed' };
+      function inspect(list) {
+        if (!Array.isArray(list)) return null;
+        var receivable = 0;
+        for (var i = 0; i < list.length; i++) {
+          var item = list[i];
+          if (!item || typeof item.canReceive !== 'function') return null;
+          if (item.canReceive()) receivable++;
+        }
+        return { total: list.length, receivable: receivable };
+      }
+      var nInfo = null, eInfo = null;
+      try { nInfo = inspect(EU.getUserExpeditions()); } catch (e) { return { ok: false, reason: 'normal_list_unreadable' }; }
+      try { eInfo = inspect(EU.getUserEventExpeditions()); } catch (e) { return { ok: false, reason: 'event_list_unreadable' }; }
+      if (!nInfo || !eInfo) return { ok: false, reason: 'expedition_list_unreadable' };
+      return {
+        ok: true, locked: false,
+        normalTotal: nInfo.total, normalReceivable: nInfo.receivable,
+        eventTotal: eInfo.total, eventReceivable: eInfo.receivable,
+        allDone: nInfo.receivable <= 0 && eInfo.receivable <= 0
+      };
+    }
+
+    async function probeGuildSupport() {
+      var U = reqModule('UserUtils');
+      if (!U) return { ok: false, reason: 'module_missing' };
+      var gs = probeService('SERVICE_GUILD');
+      if (!gs || typeof gs.enter !== 'function' || typeof gs.getMemberList !== 'function') {
+        return { ok: false, reason: 'guild_service_missing' };
+      }
+      var basic = null;
+      try { basic = U.getUserBasicData(); } catch (e) {}
+      if (!basic) return { ok: false, reason: 'user_data_missing' };
+      var joined = false;
+      try { joined = !!basic.getIsJoinedGuild(); } catch (e) {}
+      if (!joined) return { ok: true, joined: false, allDone: false };
+      var enterRes = await probeCall(gs.enter, gs);
+      if (!enterRes || typeof enterRes !== 'object' || probeExplicitError(enterRes) || enterRes.isJoinedGuild === false) {
+        return { ok: false, reason: 'enter_unconfirmed' };
+      }
+      var memRes = await probeCall(gs.getMemberList, gs);
+      if (!memRes || typeof memRes !== 'object' || probeExplicitError(memRes) || !Array.isArray(memRes.list)) {
+        return { ok: false, reason: 'member_list_unconfirmed' };
+      }
+      if (memRes.status != null && String(memRes.status) !== '200' && String(memRes.status) !== '0') {
+        return { ok: false, reason: 'member_status_' + memRes.status };
+      }
+      var members = memRes.list;
+      var myCd = typeof basic.getUserCd === 'function' ? basic.getUserCd() : '';
+      var seen = {}, targets = [];
+      for (var i = 0; i < members.length; i++) {
+        var m = members[i];
+        var cd = m && typeof m.getUserCd === 'function' ? m.getUserCd() : '';
+        if (cd && cd !== myCd && !seen[cd] && typeof m.isSendLike === 'function' && !m.isSendLike()) {
+          seen[cd] = true;
+          targets.push(cd);
+        }
+      }
+      return {
+        ok: true, joined: true, memberCount: members.length,
+        remainingCount: targets.length,
+        allDone: members.length > 0 && targets.length === 0
+      };
+    }
+
+    async function probeVip() {
+      var U = reqModule('UserUtils');
+      var VM = reqModule('VIPMasterUtils');
+      if (!U || !VM) return { ok: false, reason: 'module_missing' };
+      var vs = probeService('SERVICE_VIP');
+      if (!vs || typeof vs.getVIPInfo !== 'function') return { ok: false, reason: 'vip_service_missing' };
+      var isOpen = true;
+      try { if (typeof VM.isOpen === 'function') isOpen = !!VM.isOpen(); }
+      catch (e) { return { ok: false, reason: 'isopen_unreadable' }; }
+      if (!isOpen) {
+        return { ok: true, closed: true, dailyAvailable: false, monthlyAvailable: false, allDone: true };
+      }
+      var r = await probeCall(vs.getVIPInfo, vs);
+      if (probeExplicitError(r)) return { ok: false, reason: 'vip_data_unconfirmed' };
+      var uv = typeof U.getUserVIPInfo === 'function' ? U.getUserVIPInfo() : null;
+      if (!uv) return { ok: false, reason: 'user_vip_missing' };
+      var daily = false;
+      try { daily = typeof uv.isAvailable === 'function' ? !!uv.isAvailable() : false; }
+      catch (e) { return { ok: false, reason: 'daily_unreadable' }; }
+      var monthly = false;
+      try {
+        var mid = typeof VM.getUserMonthlyVIPId === 'function' ? VM.getUserMonthlyVIPId() : null;
+        if (mid && typeof VM.getMonthlyNotReceivedReward === 'function') {
+          var received = uv.getMonthlyReceivedRewardIdList(mid);
+          var earned = uv.getMyMonthlyEarnedPaidGem(mid);
+          var notRec = VM.getMonthlyNotReceivedReward(mid, received, earned);
+          if (!Array.isArray(notRec)) return { ok: false, reason: 'monthly_unreadable' };
+          monthly = notRec.length > 0;
+        }
+      } catch (e) { return { ok: false, reason: 'monthly_unreadable' }; }
+      return { ok: true, dailyAvailable: daily, monthlyAvailable: monthly, allDone: !daily && !monthly };
+    }
+
+    async function probeShop() {
+      var SU = reqModule('ShopUtils');
+      var SC = reqModule('ShopSceneConst');
+      if (!SU || !SC) return { ok: false, reason: 'module_missing' };
+      var ss = probeService('SERVICE_SHOP');
+      if (!ss || typeof ss.getUserData !== 'function') return { ok: false, reason: 'shop_service_missing' };
+      var ud = await probeCall(ss.getUserData, ss);
+      if (probeExplicitError(ud)) return { ok: false, reason: 'shop_data_unconfirmed' };
+      var shopIds = SC.SHOP_ID || {};
+      var goldId = shopIds.GOLD;
+      if (!goldId) return { ok: false, reason: 'gold_shop_id_missing' };
+      var goldMasters = [];
+      try { goldMasters = SU.getActiveDetailMasters(goldId) || []; } catch (e) { return { ok: false, reason: 'gold_shop_unreadable' }; }
+      if (!goldMasters.length) return { ok: false, reason: 'gold_shop_empty' };
+      var goldRemainTotal = 0;
+      for (var i = 0; i < goldMasters.length; i++) {
+        var rem = Number(SU.getRemainCount(goldMasters[i]));
+        if (!Number.isFinite(rem) || rem < 0) return { ok: false, reason: 'gold_remain_unreadable' };
+        goldRemainTotal += rem;
+      }
+      var ids = {};
+      function addId(v) { if (v !== undefined && v !== null && v !== '') ids[String(v)] = v; }
+      try {
+        var mains = SU.getActiveMainMasters() || [];
+        for (var mi = 0; mi < mains.length; mi++) addId(mains[mi].getShopId());
+      } catch (e) {}
+      for (var key in shopIds) if (Object.prototype.hasOwnProperty.call(shopIds, key)) addId(shopIds[key]);
+      var freeFound = false, freeRemain = 0;
+      for (var sk in ids) {
+        if (!Object.prototype.hasOwnProperty.call(ids, sk)) continue;
+        var sid = ids[sk];
+        var details = [];
+        try { details = SU.getActiveDetailMasters(sid) || []; } catch (e) { continue; }
+        for (var di = 0; di < details.length; di++) {
+          var d = details[di];
+          var lid = NaN;
+          try { lid = Number(d.getListId()); } catch (e) {}
+          if (lid !== 200004) continue;
+          freeFound = true;
+          var frem = Number(SU.getRemainCount(d));
+          if (!Number.isFinite(frem) || frem < 0) return { ok: false, reason: 'free_remain_unreadable' };
+          freeRemain += frem;
+        }
+      }
+      if (!freeFound) return { ok: false, reason: 'free_gem_missing' };
+      return {
+        ok: true, goldMasterCount: goldMasters.length, goldRemainTotal: goldRemainTotal,
+        freeGemFound: freeFound, freeGemRemain: freeRemain,
+        shopDone: goldRemainTotal <= 0 && freeRemain <= 0
+      };
+    }
+
+    async function probeDailyPractice() {
+      var QM = reqModule('QuestMasterUtils');
+      var QU = reqModule('QuestUtils');
+      var GC = reqModule('GameConst');
+      if (!QM || !QU || !GC) return { ok: false, reason: 'module_missing' };
+      var qs = probeService('SERVICE_QUEST');
+      if (!qs || typeof qs.getQuestData !== 'function' || typeof qs.getUserData !== 'function') {
+        return { ok: false, reason: 'quest_service_missing' };
+      }
+      var qd = await probeCall(qs.getQuestData, qs);
+      if (probeExplicitError(qd)) return { ok: false, reason: 'quest_data_unconfirmed' };
+      var ud = await probeCall(qs.getUserData, qs);
+      if (probeExplicitError(ud)) return { ok: false, reason: 'quest_user_unconfirmed' };
+      var areas = (QM.getAreaMastersByCategory(GC.AREA_CATEGORY.DAILY) || []).slice();
+      if (!areas.length) return { ok: false, reason: 'daily_area_empty' };
+      var total = 0;
+      for (var i = 0; i < areas.length; i++) {
+        var rem = Number(QU.getAreaRemainCount(areas[i].getAreaId()));
+        if (!Number.isFinite(rem) || rem < 0) return { ok: false, reason: 'remain_unreadable' };
+        total += rem;
+      }
+      return { ok: true, areaCount: areas.length, totalRemain: total, allDone: total <= 0 };
+    }
+
+    async function probeOrtoh() {
+      var HM = reqModule('HarvestMasterUtils');
+      var DT = reqModule('DateTimeUtils');
+      var CU = reqModule('CampaignUtils');
+      if (!HM || !DT) return { ok: false, reason: 'module_missing' };
+      var hs = probeService('SERVICE_HARVEST');
+      if (!hs || typeof hs.getUserData !== 'function') return { ok: false, reason: 'harvest_service_missing' };
+      var r = await probeCall(hs.getUserData, hs);
+      if (probeExplicitError(r)) return { ok: false, reason: 'harvest_data_unconfirmed' };
+      if (!r || !Array.isArray(r.harvests)) return { ok: false, reason: 'harvests_missing' };
+      var mm = HM.getMainMaster();
+      if (!mm) return { ok: false, reason: 'main_master_missing' };
+      var maxSlot = 0;
+      try { maxSlot = Number(mm.getHarvestMaxSlot()); } catch (e) { return { ok: false, reason: 'max_slot_unreadable' }; }
+      if (!Number.isFinite(maxSlot) || maxSlot <= 0) return { ok: false, reason: 'max_slot_unreadable' };
+      var resetTime = String(mm.getResetTime() || '000000');
+      var now = '', todayKey = '';
+      try {
+        now = String(DT.getCurrentDate());
+        todayKey = String(DT.getCheckDate(now, resetTime));
+      } catch (e) { return { ok: false, reason: 'date_unreadable' }; }
+      var baseMax = 1;
+      try {
+        var bm = Number(mm.getGiftCount());
+        if (Number.isFinite(bm) && bm > 0) baseMax = bm;
+      } catch (e) {}
+      var extra = 0;
+      try {
+        if (CU && typeof CU.getLimitBreakOrutoPresent === 'function') {
+          var ex = Number(CU.getLimitBreakOrutoPresent() || 0);
+          if (Number.isFinite(ex) && ex > 0) extra = ex;
+        }
+      } catch (e) {}
+      var dailyMax = baseMax + extra;
+      var bySlot = {};
+      for (var i = 0; i < r.harvests.length; i++) {
+        var h0 = r.harvests[i];
+        if (!h0 || typeof h0 !== 'object') continue;
+        var sid0 = Number(h0.slotId);
+        if (Number.isFinite(sid0) && sid0 > 0) bySlot[String(sid0)] = h0;
+      }
+      var userLevel = 0;
+      try { userLevel = Number(reqModule('UserUtils').getUserBasicData().getLevel() || 0); } catch (e) {}
+      var slotCount = 0, doneCount = 0, pending = [];
+      for (var sid = 1; sid <= maxSlot; sid++) {
+        var sm = null;
+        try { sm = HM.getSlotMaster(sid); } catch (e) { return { ok: false, reason: 'slot_master_unreadable' }; }
+        if (!sm) continue;
+        var locked = false, fn = 0;
+        try { fn = Number(typeof sm.getSlotFunction === 'function' ? sm.getSlotFunction() : 0); } catch (e) {}
+        if (fn === 1) locked = true;
+        else if (fn === 2) {
+          try { locked = Number(sm.getFunctionParam1()) > userLevel; }
+          catch (e) { return { ok: false, reason: 'slot_lock_unreadable' }; }
+        } else if (fn === 3) {
+          try {
+            var IM0 = reqModule('ItemMasterUtils');
+            var IU0 = reqModule('ItemUtils');
+            var im0 = IM0.getMainMaster(sm.getFunctionParam1());
+            var cnt0 = IU0.getItemCountByTypeAndId(im0.getItemType(), im0.getItemId()) || 0;
+            locked = Number(sm.getFunctionParam2()) > Number(cnt0);
+          } catch (e) { return { ok: false, reason: 'slot_lock_unreadable' }; }
+        }
+        if (locked) continue;
+        slotCount++;
+        var h = bySlot[String(sid)];
+        if (!h || !Number(h.itemId)) {
+          var rec0 = h && h.receiveDate ? String(h.receiveDate) : '';
+          var canAct = true;
+          try { canAct = !rec0 || String(DT.getCheckDate(rec0, resetTime)) < todayKey; }
+          catch (e) { return { ok: false, reason: 'receive_date_unreadable' }; }
+          if (canAct) pending.push({ slotId: sid, state: 'empty' });
+          else doneCount++;
+          continue;
+        }
+        var itemId = Number(h.itemId);
+        var itemMaster = null;
+        try { itemMaster = HM.getItemMaster(itemId); } catch (e) {}
+        if (!itemMaster) return { ok: false, reason: 'item_master_missing' };
+        var maxLevel = 0;
+        try { maxLevel = Number(itemMaster.getHarvestItemLevelMax()); } catch (e) {}
+        if (!Number.isFinite(maxLevel) || maxLevel <= 0) return { ok: false, reason: 'max_level_unreadable' };
+        var lv = Number(h.level || 0);
+        var rec = h.receiveDate ? String(h.receiveDate) : '';
+        if (lv >= maxLevel) {
+          var canRecv = true;
+          try { canRecv = !rec || String(DT.getCheckDate(rec, resetTime)) < todayKey; }
+          catch (e) { return { ok: false, reason: 'receive_date_unreadable' }; }
+          if (canRecv) pending.push({ slotId: sid, state: 'max_unreceived' });
+          else doneCount++;
+        } else {
+          var used = 0;
+          try {
+            var hd = h.harvestDate ? String(h.harvestDate) : '';
+            used = (hd && String(DT.getCheckDate(hd, resetTime)) === todayKey)
+              ? Math.max(0, Number(h.todayCount || 0)) : 0;
+          } catch (e) { return { ok: false, reason: 'harvest_date_unreadable' }; }
+          if (!Number.isFinite(used)) return { ok: false, reason: 'today_count_unreadable' };
+          var left = Math.max(0, dailyMax - used);
+          if (left > 0) pending.push({ slotId: sid, state: 'feed_left', feedsLeft: left });
+          else doneCount++;
+        }
+      }
+      if (slotCount <= 0) return { ok: false, reason: 'no_unlocked_slot' };
+      return { ok: true, slotCount: slotCount, doneCount: doneCount, dailyMax: dailyMax, pending: pending, allDone: pending.length === 0 };
+    }
+
+    async function probeDailyRaidBoss() {
+      var GC = reqModule('GameConst');
+      var MU = reqModule('MissionUtils');
+      if (!GC || !MU || !GC.MISSION_CATEGORY) return { ok: false, reason: 'module_missing' };
+      var service = probeService('SERVICE_MISSION');
+      if (!service || typeof service.getUserData !== 'function') return { ok: false, reason: 'mission_service_missing' };
+      var reply = await probeCall(service.getUserData, service);
+      if (probeExplicitError(reply)) return { ok: false, reason: 'mission_sync_unconfirmed' };
+      var rows = MU.getUserMissionsByCategory(GC.MISSION_CATEGORY.DAILY) || [];
+      var target = null;
+      for (var i = 0; i < rows.length; i++) {
+        var m = rows[i];
+        var dm0 = m && m.detailMaster;
+        var mid0 = dm0 && typeof dm0.getMissionId === 'function' ? Number(dm0.getMissionId()) : 0;
+        var text0 = dm0 && typeof dm0.getText === 'function' ? String(dm0.getText()) : '';
+        if (mid0 === 100001008 || /讨伐任意\s*Raid\s*首领/i.test(text0)) { target = m; break; }
+      }
+      if (!target) return { ok: false, reason: 'daily_raid_boss_mission_missing' };
+      var dm = target.detailMaster || {};
+      var completed = typeof target.isCompleted === 'function' && target.isCompleted() === true;
+      var received = typeof target.isReceived === 'function' && target.isReceived() === true;
+      var receivable = typeof target.isReceivable === 'function' && target.isReceivable() === true;
+      var clearCount = null, needCount = null;
+      try { clearCount = Number(target.getClearCount()); } catch (e) {}
+      try { if (typeof dm.getConditionCount === 'function') needCount = Number(dm.getConditionCount()); } catch (e2) {}
+      return {
+        ok: true,
+        missionId: typeof dm.getMissionId === 'function' ? Number(dm.getMissionId()) : 0,
+        text: typeof dm.getText === 'function' ? String(dm.getText()) : '',
+        completed: completed, received: received, receivable: receivable,
+        clearCount: Number.isFinite(clearCount) ? clearCount : null,
+        needCount: Number.isFinite(needCount) ? needCount : null,
+        allDone: completed || received
+      };
+    }
+
     // ---------------- 探索 ----------------
     async function resolveExpeditionResult() {
       if (!active('QuestExpeditionResult')) return false;
@@ -611,24 +1023,46 @@
       return true;
     }
 
-    async function stepExpedition() {
-      await ensureHome();
-      var exp = 'Root/HomeRoot/HomeWindow/HomeTopLayer/HomeSubMenuLayer/Frame/Background/ExpeditionButton/Btn_SquareGrade';
-      await waitFor(function () { return active(exp); }, 3000, '主页探索入口', 150);
-      var b = at(exp);
-      var p = b ? findAny(b, 'IconAttention') : null;
-      if (!p) {
-        var par = at('Root/HomeRoot/HomeWindow/HomeTopLayer/HomeSubMenuLayer/Frame/Background/ExpeditionButton');
-        p = par ? findAny(par, 'IconAttention') : null;
+    function expeditionModeState() {
+      var layer = at('Root/QuestRoot/QuestSpAreaSelectWindow/Layers/QuestSpAreaSelectLayer');
+      if (!layer) return null;
+      var cs = layer._components || [], comp = null;
+      for (var i = 0; i < cs.length; i++) {
+        try { if (compClass(cs[i]) === 'QuestSpAreaSelectLayer') { comp = cs[i]; break; } } catch (e) {}
       }
-      if (p && !p.active) {
-        await ensureHome();
-        return { status: 'skipped', reason: '无红点，探索未完成/仍在倒计时' };
+      if (!comp) return null;
+      var sw = comp.switchEventButton;
+      var node = sw && sw.node ? sw.node : null;
+      var inter = true;
+      try { inter = sw ? (sw.interactable !== false) : false; } catch (e) { inter = false; }
+      return {
+        event: !!comp._isEventExpedition,
+        sw: !!(node && isActive(node)),
+        inter: inter,
+        on: (sw && sw.isOnToggle !== undefined) ? !!sw.isOnToggle : null
+      };
+    }
+    async function switchToEventExpedition() {
+      var st = expeditionModeState();
+      if (st && st.event) return true;
+      if (!st || !st.sw) throw new Error('活动探索开关未显示（活动探索可能未开放）');
+      if (st.inter === false) throw new Error('活动探索开关不可用');
+      var swPath = 'Root/QuestRoot/QuestSpAreaSelectWindow/Layers/QuestSpAreaSelectLayer/ScrollComponent/SwitchButton ';
+      var swNode = at(swPath);
+      if (!swNode) {
+        var layer = at('Root/QuestRoot/QuestSpAreaSelectWindow/Layers/QuestSpAreaSelectLayer');
+        swNode = layer ? (findActive(layer, 'SwitchButton ') || findActive(layer, 'SwitchButton')) : null;
       }
-      if (!p) H.log('未找到探索红点节点，按进入检查处理', 'WARN');
-      await click(exp, '主页探索入口', 4000);
-      await waitFor(function () { return active('Root/QuestRoot/QuestSpAreaSelectWindow'); }, 6000, '素材探索页', 150);
-      await clickUnder('Root/QuestRoot/QuestSpAreaSelectWindow', 'Full recovery', '全部回收', 6000);
+      if (!swNode) throw new Error('未找到活动探索切换开关');
+      var tap = tapNode(swNode);
+      if (tap.indexOf('ok') !== 0) throw new Error('点击活动探索开关失败：' + tap);
+      H.log('点击：切换到活动探索', 'INFO');
+      await waitFor(function () { var s = expeditionModeState(); return !!(s && s.event); }, 6000, '活动探索模式生效', 200);
+      await H.nap(250);
+      return true;
+    }
+    async function collectExpeditionCurrent(label) {
+      await clickUnder('Root/QuestRoot/QuestSpAreaSelectWindow', 'Full recovery', label + '·全部回收', 6000);
       // 结算奖励逐个弹出时允许点屏幕催加载
       var deadline = Date.now() + 14000;
       var lastTap = 0;
@@ -640,15 +1074,75 @@
         }
         await H.nap(180);
       }
-      await waitFor(function () { return active('QuestExpeditionResult'); }, 3000, '探索完成奖励页', 150);
+      await waitFor(function () { return active('QuestExpeditionResult'); }, 3000, label + '探索完成奖励页', 150);
       await resolveExpeditionResult();
+    }
+    async function stepExpedition() {
       await ensureHome();
-      return { status: 'done', reason: '探索已全部回收并重新派出' };
+      var exp = 'Root/HomeRoot/HomeWindow/HomeTopLayer/HomeSubMenuLayer/Frame/Background/ExpeditionButton/Btn_SquareGrade';
+      await waitFor(function () { return active(exp); }, 3000, '主页探索入口', 150);
+      var probe = await runProbe('探索', probeExpedition);
+      var doNormal = true, doEvent = false;
+      if (probe && probe.allDone) {
+        if (probe.locked) H.log('只读预检：探索系统尚未解锁，跳过进入探索页', 'INFO');
+        else H.log('只读预检：常规探索 ' + Number(probe.normalTotal || 0) + ' 队无可回收，活动探索 ' + Number(probe.eventTotal || 0) + ' 队无可回收，跳过进入探索页', 'INFO');
+        return { status: 'skipped', reason: '暂无可回收探索队伍（只读预检）' };
+      }
+      if (probe) {
+        doNormal = Number(probe.normalReceivable || 0) > 0;
+        doEvent = Number(probe.eventReceivable || 0) > 0;
+        H.log('只读预检：常规探索可回收 ' + Number(probe.normalReceivable || 0) + ' 队，活动探索可回收 ' + Number(probe.eventReceivable || 0) + ' 队，进入探索页处理', 'INFO');
+      } else {
+        // 预检不可用时回退原来的主页红点判断
+        var b = at(exp);
+        var p = b ? findAny(b, 'IconAttention') : null;
+        if (!p) {
+          var par = at('Root/HomeRoot/HomeWindow/HomeTopLayer/HomeSubMenuLayer/Frame/Background/ExpeditionButton');
+          p = par ? findAny(par, 'IconAttention') : null;
+        }
+        if (p && !p.active) {
+          await ensureHome();
+          return { status: 'skipped', reason: '无红点，探索未完成/仍在倒计时' };
+        }
+        if (!p) H.log('未找到探索红点节点，按进入检查处理', 'WARN');
+      }
+      var handled = [];
+      if (doNormal) {
+        await ensureHome();
+        await click(exp, '主页探索入口', 4000);
+        await waitFor(function () { return active('Root/QuestRoot/QuestSpAreaSelectWindow'); }, 6000, '素材探索页', 150);
+        await collectExpeditionCurrent('常规探索');
+        handled.push('常规探索');
+        await ensureHome();
+      }
+      if (doEvent) {
+        await ensureHome();
+        await click(exp, '主页探索入口', 4000);
+        await waitFor(function () { return active('Root/QuestRoot/QuestSpAreaSelectWindow'); }, 6000, '素材探索页', 150);
+        await switchToEventExpedition();
+        await collectExpeditionCurrent('活动探索');
+        handled.push('活动探索');
+        await ensureHome();
+      }
+      if (!handled.length) {
+        await ensureHome();
+        return { status: 'skipped', reason: '暂无可回收探索队伍' };
+      }
+      return { status: 'done', reason: '探索已全部回收并重新派出（' + handled.join('、') + '）' };
     }
 
     // ---------------- 公会 ----------------
     async function stepGuild() {
       await ensureHome();
+      var probe = await runProbe('公会应援', probeGuildSupport);
+      if (probe && !probe.joined) return { status: 'skipped', reason: '当前账号未加入公会，已跳过公会应援' };
+      if (probe && probe.allDone) {
+        H.log('只读预检：公会 ' + Number(probe.memberCount || 0) + ' 名成员今日均已应援，跳过进入公会页', 'INFO');
+        return { status: 'skipped', reason: '今日已应援（只读预检全员已完成）' };
+      }
+      if (probe) {
+        H.log('只读预检：公会 ' + Number(probe.memberCount || 0) + ' 名成员中还有 ' + Number(probe.remainingCount || 0) + ' 人未应援，进入公会页处理', 'INFO');
+      }
       await click('Root/HomeRoot/HomeWindow/HomeTopLayer/HomeSubMenuLayer/Frame/Background/GuildButton/Btn_SquareGrade', '主页公会入口', 5000);
       await waitRoot('GuildRoot', 6000);
       await waitFor(function () { return active('Root/GuildRoot/GuildEntranceWindow'); }, 6000, '公会入口页', 150);
@@ -705,10 +1199,21 @@
     async function stepVip() {
       await ensureHome();
       var vipBtn = 'Root/HomeRoot/HomeWindow/HomeTopLayer/HomeSubMenuLayer2/Frame/Background/VipButton/Btn_SquareGrade';
-      var b = at(vipBtn);
-      var r = b ? findAny(b, 'Base_RedRhombus') : null;
-      if (!b || !r) return { status: 'skipped', reason: 'VIP 红点未亮，今日/本月奖励已领' };
-      if (!r.active) return { status: 'skipped', reason: 'VIP 红点未亮，今日/本月奖励已领' };
+      var probe = await runProbe('VIP', probeVip);
+      if (probe && probe.allDone) {
+        if (probe.closed) H.log('只读预检：VIP 系统当前未开放，跳过进入 VIP 页', 'INFO');
+        else H.log('只读预检：VIP 每日/每月奖励均已领取，跳过进入 VIP 页', 'INFO');
+        return { status: 'skipped', reason: 'VIP 今日/本月奖励已领（只读预检）' };
+      }
+      if (probe) {
+        H.log('只读预检：VIP 每日奖励' + (probe.dailyAvailable ? '可领' : '已领') + '，每月奖励' + (probe.monthlyAvailable ? '可领' : '已领') + '，进入 VIP 页处理', 'INFO');
+      } else {
+        // 预检不可用时回退原来的红点判断
+        var b = at(vipBtn);
+        var r = b ? findAny(b, 'Base_RedRhombus') : null;
+        if (!b || !r) return { status: 'skipped', reason: 'VIP 红点未亮，今日/本月奖励已领' };
+        if (!r.active) return { status: 'skipped', reason: 'VIP 红点未亮，今日/本月奖励已领' };
+      }
       await ensureSubmenuExpanded();
       await click(vipBtn, 'VIP 入口', 4000);
       await waitPopup('VipPopup', 6000);
@@ -1132,6 +1637,20 @@
     }
     async function stepOrtoh() {
       await ensureHome();
+      var probe = await runProbe('欧特', probeOrtoh);
+      if (probe && probe.allDone) {
+        H.log('只读预检：已解锁 ' + Number(probe.slotCount || 0) + ' 个欧特槽位今日均已完成，跳过进入欧特页', 'INFO');
+        return { status: 'skipped', reason: '欧特今日已喂/已领/续种完成（只读预检）' };
+      }
+      if (probe) {
+        var pendTxt = [];
+        var plist = probe.pending || [];
+        for (var pi = 0; pi < plist.length; pi++) {
+          var pe = plist[pi];
+          pendTxt.push('槽位' + pe.slotId + (pe.state === 'empty' ? '待续种' : (pe.state === 'max_unreceived' ? '满级待领取' : '待喂养')));
+        }
+        H.log('只读预检：欧特还有 ' + plist.length + ' 个槽位待处理（' + pendTxt.join('、') + '），进入欧特页', 'INFO');
+      }
       await ensureSubmenuExpanded();
       await clickWhenReady(ORTOH_ENTRY, '欧特入口', 4000);
       await waitRoot('GachaRoot', 6000);
@@ -1215,19 +1734,78 @@
     }
 
     // ---------------- 练习室 ----------------
+    function practiceSkipScreenState() {
+      var root = at('DailyBulkSkipResult');
+      if (!isActive(root)) return { open: false };
+      var comp = findCompActive('DailyBulkSkipBattleEndResult');
+      var out = { open: true, found: !!comp, screenActive: false, next1: false, next2: false, skip2: false };
+      if (comp) {
+        var b = comp.screenButton;
+        var node = b && b.node ? b.node : null;
+        out.screenActive = !!(node && isActive(node));
+        out.skip2 = !!comp._isSkipWin2;
+      }
+      out.next1 = active('DailyBulkSkipResult/Group1/Buttons/NextButton1');
+      out.next2 = active('DailyBulkSkipResult/Group2/Buttons/NextButton2');
+      return out;
+    }
+    async function urgePracticeLootLoading(phase, timeout) {
+      var t0 = Date.now();
+      while (Date.now() - t0 < (timeout || 8000)) {
+        H.checkStop();
+        var st = practiceSkipScreenState();
+        if (!st.open) return false;
+        if (st.screenActive) {
+          var comp = findCompActive('DailyBulkSkipBattleEndResult');
+          var b = comp ? comp.screenButton : null;
+          var node = b && b.node ? b.node : null;
+          if (node) {
+            var r = tapNode(node);
+            if (String(r).indexOf('ok') === 0) {
+              H.log('练习室结算' + phase + '战利品逐个出现，点一次屏幕催加载', 'INFO');
+              await H.nap(150);
+              return true;
+            }
+          }
+        }
+        if (st.next2) return false;
+        await H.nap(120);
+      }
+      H.log('练习室结算' + phase + '未点到催加载屏幕按钮，继续等结算按钮', 'WARN');
+      return false;
+    }
     async function stepPractice() {
       await ensureHome();
+      var probe = await runProbe('每日练习室', probeDailyPractice);
+      if (probe && probe.allDone) {
+        H.log('只读预检：每日练习室 ' + Number(probe.areaCount || 0) + ' 个训练区剩余次数均为 0，跳过进入关卡页', 'INFO');
+        return { status: 'skipped', reason: '每日练习室已完成（只读预检剩余次数为 0）' };
+      }
+      if (probe) H.log('只读预检：每日练习室剩余 ' + Number(probe.totalRemain || 0) + ' 次，进入关卡页执行每日一键跳过', 'INFO');
       await clickWhenReady('Menu/GlobalFooter/Layout/QuestButton', '底部关卡按钮', 6000);
       await waitRoot('QuestTopRoot', 6000);
       await waitFor(function () { return active('Root/QuestTopRoot/QuestTopWindow'); }, 5000, '关卡TOP', 150);
       var btnRel = 'Root/QuestTopRoot/QuestTopWindow/QuestTopLayer/ButtonGroup/DailySkipAllButton';
-      var b = at(btnRel);
-      var mark = b ? findAny(b, 'ExecutableMark') : null;
+      // 关卡 TOP 进场动画期间 ExecutableMark 还没亮，先等服务器日常数据回来，避免误判已完成
+      var mark = null;
+      var markDeadline = Date.now() + 10000;
+      while (Date.now() < markDeadline) {
+        H.checkStop();
+        var bb = at(btnRel);
+        mark = bb ? findAny(bb, 'ExecutableMark') : null;
+        if (mark && mark.active && isActive(mark)) break;
+        await H.nap(250);
+      }
+      if (mark && !mark.active) {
+        await H.nap(500);
+        var bb2 = at(btnRel);
+        mark = bb2 ? findAny(bb2, 'ExecutableMark') : null;
+      }
       if (mark && !mark.active) {
         await ensureHome();
         return { status: 'skipped', reason: '每日练习室已完成（可执行标记已灭）' };
       }
-      await click(btnRel, '每日一键跳过', 5000);
+      await clickWhenReady(btnRel, '每日一键跳过', 8000);
       await waitPopup('DailyBulkSkipConfirmPopup', 6000);
       var popupRel = 'popupParent/DailyBulkSkipConfirmPopup';
       var pr = at(popupRel);
@@ -1246,10 +1824,20 @@
       await click(sortie, '挑战（确认跳过）', 3000);
       await waitFor(function () { return active('DailyBulkSkipResult'); }, 16000, '练习室跳过结算页', 200);
       await click('DailyBulkSkipResult/Group1/Buttons/NextButton1', '前往下一页', 5000);
+      // 获得道具页战利品逐个出现，出现全屏 ScreenButton 时只点一次催加载
+      await urgePracticeLootLoading('获得道具页', 8000);
       await waitFor(function () { return active('DailyBulkSkipResult/Group2/Buttons/NextButton2'); }, 8000, '练习室结算第二页', 180);
       await click('DailyBulkSkipResult/Group2/Buttons/NextButton2', '关卡TOP', 5000);
       await waitGone(function () { return active('DailyBulkSkipResult'); }, 8000, '练习室结算关闭');
-      var mark2 = at(btnRel) ? findAny(at(btnRel), 'ExecutableMark') : null;
+      var mark2 = null;
+      var mark2Deadline = Date.now() + 6000;
+      while (Date.now() < mark2Deadline) {
+        H.checkStop();
+        var mb = at(btnRel);
+        mark2 = mb ? findAny(mb, 'ExecutableMark') : null;
+        if (mark2 && !mark2.active) break;
+        await H.nap(250);
+      }
       if (mark2 && mark2.active) {
         await ensureHome();
         return { status: 'failed', reason: '练习室完成后可执行标记仍亮' };
@@ -1324,6 +1912,14 @@
     }
     async function stepShop() {
       await ensureHome();
+      var probe = await runProbe('商店', probeShop);
+      if (probe && probe.shopDone) {
+        H.log('只读预检：金币商店剩余 0 件，特别页免费原神石剩余 0，跳过进入商店页', 'INFO');
+        return { status: 'skipped', reason: '今日商店已清理（只读预检无可买/可领）' };
+      }
+      if (probe) {
+        H.log('只读预检：金币商店剩余 ' + Number(probe.goldRemainTotal || 0) + ' 件，特别页免费原神石剩余 ' + Number(probe.freeGemRemain || 0) + '，进入商店页处理', 'INFO');
+      }
       await clickWhenReady('Menu/GlobalFooter/Layout/ShopButton', '底部商店按钮', 6000);
       await waitRoot('ShopRoot', 6000);
       await waitFor(function () { return active('Root/ShopRoot/ShopListWindow2'); }, 6000, '商店列表', 150);
@@ -1415,13 +2011,24 @@
       return { status: 'done', reason: (bought ? '金币商店已购买' : '金币商店无可买/已买') + '；' + (gemClaimed ? '免费原神石已领' : '免费原神石已领过/未领到') };
     }
 
-    // ---------------- 团体战支援 ----------------
+    // ---------------- 团体战支援（每日 Boss 任务只打 1 场） ----------------
     async function stepRaid() {
       await ensureHome();
       if (!hooks.runRaidSupport) return { status: 'blocked', reason: '未接入团体战支援执行器' };
+      // 先只读预检每日任务「讨伐任意Raid首领1只」：已完成就跳过，未完成只打 1 场
+      var pre = await runProbe('每日团体战Boss任务', probeDailyRaidBoss);
+      if (pre && pre.allDone) {
+        var preProg = (pre.clearCount !== null && pre.needCount !== null) ? (pre.clearCount + '/' + pre.needCount) : '已完成';
+        H.log('只读预检：每日团体战 Boss 任务已完成（' + preProg + '），跳过团体战支援', 'INFO');
+        return { status: 'skipped', reason: '今日团体战 Boss 任务已完成（只读预检）' };
+      }
+      if (pre) {
+        var curProg = (pre.clearCount !== null && pre.needCount !== null) ? ('当前 ' + pre.clearCount + '/' + pre.needCount) : '当前未完成';
+        H.log('只读预检：每日团体战 Boss 任务未完成（' + curProg + '），本次只打到完成 1 只 Boss', 'INFO');
+      }
       var rounds = 0;
       try {
-        rounds = Number(await hooks.runRaidSupport({ maxPeople: 3, autoDrink: false, manualFilter: true }) || 0);
+        rounds = Number(await hooks.runRaidSupport({ maxPeople: 3, autoDrink: false, manualFilter: true, maxRounds: 1 }) || 0);
         H.checkStop();
       } finally {
         try {
@@ -1438,7 +2045,13 @@
         try { await ensureHome(); } catch (e) {}
       }
       if (rounds <= 0) return { status: 'blocked', reason: '团体战支援完成 0 场（没有可进入的房间）' };
-      return { status: 'done', reason: '团体战支援完成 ' + rounds + ' 场，已打到 RP 不足' };
+      var post = await runProbe('每日团体战Boss任务', probeDailyRaidBoss);
+      if (post && post.allDone) return { status: 'done', reason: '团体战支援完成 ' + rounds + ' 场，每日团体战 Boss 任务已完成' };
+      if (post) {
+        var postProg = (post.clearCount !== null && post.needCount !== null) ? (post.clearCount + '/' + post.needCount) : '仍未完成';
+        return { status: 'blocked', reason: '团体战支援完成 ' + rounds + ' 场，但只读复核每日任务仍未完成（' + postProg + '）' };
+      }
+      return { status: 'blocked', reason: '团体战支援完成 ' + rounds + ' 场，但每日任务完成状态只读复核未确认' };
     }
 
     // ---------------- 任务 ----------------
