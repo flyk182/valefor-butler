@@ -1092,8 +1092,14 @@
 
   // ---------------- 团体战支援 ----------------
   async function runSupport(cfg) {
-    const maxPeople = Number(cfg.maxPeople == null ? 3 : cfg.maxPeople);
-    const threshold = maxPeople <= 0 ? 1000000000 : maxPeople + 1;
+    const rawMaxPeople = Number(cfg.maxPeople == null ? 3 : cfg.maxPeople);
+    const maxPeople = isFinite(rawMaxPeople) ? Math.max(1, Math.min(99, Math.floor(rawMaxPeople))) : 3;
+    const threshold = maxPeople + 1;
+    let hpLimit = null;
+    if (cfg.minHpPct !== undefined && cfg.minHpPct !== null && cfg.minHpPct !== '') {
+      const hv = Number(cfg.minHpPct);
+      if (isFinite(hv)) hpLimit = Math.max(1, Math.min(100, hv));
+    }
     const poolMode = !!cfg.poolSupport;
     const extraOnly = !!cfg.extraOnly;
     const fallbackExtra = poolMode && !!cfg.fallbackExtra && !extraOnly;
@@ -1169,12 +1175,14 @@
     const bossNames = allBosses ? '全 BOSS' : (bossIds || []).map(id => (BOSS_INFO[id] && BOSS_INFO[id][0]) || id).join('/');
     if (poolMode) {
       log(tag + '：开始（' + (extraMode ? '仅 EXTRA 0 消耗' : '不修改游戏筛选，按当前筛选选房') +
-        '，人数 ' + (maxPeople <= 0 ? '不限' : '≤' + maxPeople) +
+        '，人数 ' + '≤' + maxPeople +
+        (hpLimit != null ? ('，最低 BOSS 血量 ≥' + hpLimit + '%') : '') +
         '，自动喝RP药：' + (extraMode ? '关闭' : (autoDrink ? (drinkScope === 'all' ? '活动药+普通药' : '只喝活动药') : '关闭')) +
         (extraMode ? '' : ('，RP 下限 ' + lowRp + '，补到 ≥' + highRp + (fallbackExtra ? '，体力耗尽/药用完自动转 EXTRA 支援' : ''))) + '）');
     } else {
       log('团体战支援：开始（' + (manualFilter ? '玩家自行筛选' : '脚本筛选') +
-        '，人数 ' + (maxPeople <= 0 ? '不限' : '≤' + maxPeople) +
+        '，人数 ' + '≤' + maxPeople +
+        (hpLimit != null ? ('，最低 BOSS 血量 ≥' + hpLimit + '%') : '') +
         '，自动喝RP药：' + (autoDrink ? (drinkScope === 'all' ? '活动药+普通药' : '只喝活动药') : '关闭') +
         (manualFilter ? '' : '，BOSS ' + (bossNames || '全 BOSS') + '，难度 ' + (diffs.join('/') || '不限')) + '）');
     }
@@ -1362,7 +1370,11 @@
       const candidates = rooms.filter(x => {
         if (!x || !x.enabled) return false;
         const n = Number(x.entryCount);
-        if (!isFinite(n) || n >= threshold) return false;
+        if (!isFinite(n) || n <= 0 || n >= threshold) return false;
+        if (hpLimit != null && x.hpPct != null) {
+          const hp = Number(x.hpPct);
+          if (isFinite(hp) && hp < hpLimit) return false;
+        }
         const d = String(x.difficulty || '').toUpperCase();
         if (poolMode && extraMode) return d === 'EXTRA';
         if (poolMode && !extraMode) {
@@ -1427,7 +1439,8 @@
         await sleep(280);
         continue;
       }
-      log(`发现 ${best.entryCount} 人房 ${best.difficulty || ''} 消耗 ${best.cost == null ? '?' : best.cost} RP，已点参战`);
+      log(`发现 ${best.entryCount} 人房 ${best.difficulty || ''} 消耗 ${best.cost == null ? '?' : best.cost} RP` +
+        (hpLimit != null ? `（血量 ${best.hpPct != null ? Number(best.hpPct).toFixed(1) + '%' : '?'}）` : '') + '，已点参战');
 
       let after = await waitForScreenSet(['confirm', 'team', 'summon', 'rp', 'ended', 'full', 'join_fail',
         'reward_warn', 'info', 'score', 'result', 'loot'], 12000);
