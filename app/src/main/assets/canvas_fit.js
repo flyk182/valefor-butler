@@ -26,8 +26,35 @@
     return { w: Math.round(w), h: Math.round(h) };
   }
 
+  function parseUrl(src) {
+    try { return new URL(String(src || ''), location.href); } catch (e) { return null; }
+  }
+
+  function isEroGameFrame(src) {
+    var u = parseUrl(src);
+    if (!u || u.protocol !== 'https:') return false;
+    var host = String(u.hostname || '').toLowerCase();
+    var path = String(u.pathname || '');
+    var pathOk = /^\/client\/[^/]+\/index(?:_erolabs(?:_sp)?)?\.html$/i.test(path);
+    if (!pathOk) return false;
+    if (/^erolabs-client-[a-z0-9-]+\.r\.cravesaga\.johren\.games$/i.test(host)) return true;
+    if (/^d[a-z0-9]{8,24}\.cloudfront\.net$/i.test(host)) return /[?&]token=[^&]+/.test(u.search || '');
+    if (/(^|\.)(?:mg|www)?\.?ero-labs\.(?:com|tech|guru)$/i.test(host)) return true;
+    return /cravesaga|crave-saga|erolabs/i.test(host);
+  }
+
+  function isDirectEroGame(src) {
+    var u = parseUrl(src);
+    if (!u) return false;
+    var host = String(u.hostname || '').toLowerCase();
+    return /^erolabs-client-[a-z0-9-]+\.r\.cravesaga\.johren\.games$/i.test(host)
+      && /^\/client\/[^/]+\/index(?:_erolabs(?:_sp)?)?\.html$/i.test(String(u.pathname || ''));
+  }
+
   function applyOuter() {
     try {
+      if (window !== window.top) return;
+      if (/^\/client\/[^/]+\/index(?:_erolabs(?:_sp)?)?\.html$/i.test(location.pathname)) return;
       if (/login|signin|auth/i.test(location.href)) return;
       var id = 'hlf-pure-outer';
       var isDmm = /(?:^|\.)dmm\.(com|co\.jp)$/i.test(location.hostname);
@@ -41,22 +68,34 @@
           'iframe#game_frame, iframe[name="game_frame"], iframe[src*="osapi.dmm.com"], iframe[src*="osapi.dmm.co.jp"], iframe[src*="artemis.games.dmm.com"], iframe[src*="artemis.games.dmm.co.jp"]'
         );
       } else {
-        gameIframe = iframes.find(function (f) {
-          var src = String(f.src || '');
-          if (isIgnoredFrame(src)) return false;
-          return /(crave-saga|cravesaga|c-saga|csaga|erolabsshare|game|play)/i.test(src) || f.id === 'game_frame' || f.name === 'game_frame';
-        }) || iframes.find(function (f) {
-          var src = String(f.src || '');
-          if (isIgnoredFrame(src)) return false;
-          var r = f.getBoundingClientRect();
-          return r.width >= 200 && r.height >= 200;
-        });
+        // EROLABS：优先精准匹配 /client/.../index_erolabs*.html（含 cloudfront 中转页）
+        gameIframe = iframes.find(function (f) { return isEroGameFrame(f.src); }) || null;
+        if (!gameIframe) {
+          gameIframe = iframes.find(function (f) {
+            var src = String(f.src || '');
+            if (isIgnoredFrame(src)) return false;
+            return /(crave-saga|cravesaga|c-saga|csaga|erolabsshare|game|play)/i.test(src) || f.id === 'game_frame' || f.name === 'game_frame';
+          }) || iframes.find(function (f) {
+            var src = String(f.src || '');
+            if (isIgnoredFrame(src)) return false;
+            var r = f.getBoundingClientRect();
+            return r.width >= 200 && r.height >= 200;
+          }) || null;
+        }
+        // 和葛卜出击一致：直连游戏入口时不再保留 EROLABS 外壳，直接顶层进入游戏页
+        if (gameIframe && isDirectEroGame(gameIframe.src)) {
+          var direct = String(gameIframe.src);
+          if (direct !== location.href && !/\/client\/[^/]+\/index(?:_erolabs(?:_sp)?)?\.html$/i.test(location.pathname)) {
+            try { location.replace(direct); } catch (e) {}
+            return;
+          }
+        }
       }
       if (!gameIframe) return;
       if (gameIframe.getAttribute('data-hlf-outer-game') !== '1') {
         gameIframe.setAttribute('data-hlf-outer-game', '1');
         var p = gameIframe.parentElement;
-        while (p && p !== document.documentElement) {
+        while (p) {
           p.setAttribute('data-hlf-anc', '1');
           p = p.parentElement;
         }
@@ -68,20 +107,42 @@
         (document.head || document.documentElement).appendChild(style);
       }
       var vp = viewportSize();
-      style.textContent = [
-        'html, body { margin: 0 !important; padding: 0 !important; overflow: hidden !important;',
-        '  background: #070b0f !important; width: ' + vp.w + 'px !important; height: ' + vp.h + 'px !important; }',
-        'header, footer, nav, aside, .dmm-ntgnavi, [class*="ntgnavi"], #ntg-recommend { display: none !important; }',
-        '[data-hlf-anc="1"] { transform: none !important; filter: none !important; perspective: none !important;',
-        '  contain: none !important; clip-path: none !important; opacity: 1 !important; visibility: visible !important;',
-        '  overflow: visible !important; }',
-        'iframe[data-hlf-outer-game="1"] { position: fixed !important; top: 0 !important; left: 0 !important;',
-        '  width: ' + vp.w + 'px !important; height: ' + vp.h + 'px !important;',
-        '  min-height: 0 !important; max-width: none !important; max-height: none !important;',
-        '  border: 0 !important; margin: 0 !important; padding: 0 !important;',
-        '  opacity: 1 !important; visibility: visible !important; display: block !important;',
-        '  z-index: 2147483640 !important; background: transparent !important; }'
-      ].join('\n');
+      if (isDmm) {
+        style.textContent = [
+          'html, body { margin: 0 !important; padding: 0 !important; overflow: hidden !important;',
+          '  background: #070b0f !important; width: ' + vp.w + 'px !important; height: ' + vp.h + 'px !important; }',
+          'header, footer, nav, aside, .dmm-ntgnavi, [class*="ntgnavi"], #ntg-recommend { display: none !important; }',
+          '[data-hlf-anc="1"] { transform: none !important; filter: none !important; perspective: none !important;',
+          '  contain: none !important; clip-path: none !important; opacity: 1 !important; visibility: visible !important;',
+          '  overflow: visible !important; }',
+          'iframe[data-hlf-outer-game="1"] { position: fixed !important; top: 0 !important; left: 0 !important;',
+          '  width: ' + vp.w + 'px !important; height: ' + vp.h + 'px !important;',
+          '  min-height: 0 !important; max-width: none !important; max-height: none !important;',
+          '  border: 0 !important; margin: 0 !important; padding: 0 !important;',
+          '  opacity: 1 !important; visibility: visible !important; display: block !important;',
+          '  z-index: 2147483640 !important; background: transparent !important; }'
+        ].join('\n');
+      } else {
+        // EROLABS 外壳页：像葛卜出击一样把游戏 iframe 钉满整个视口，并隐藏外壳所有兄弟节点（含站点头部）
+        style.textContent = [
+          'html, body { margin: 0 !important; padding: 0 !important; overflow: hidden !important;',
+          '  background: #070b0f !important; width: 100% !important; height: 100% !important; }',
+          'header, footer, nav, aside, #NewsFooter, #Background, .bannerimg { display: none !important; }',
+          '[data-hlf-anc="1"] { transform: none !important; filter: none !important; perspective: none !important;',
+          '  contain: none !important; clip-path: none !important; opacity: 1 !important; visibility: visible !important;',
+          '  overflow: visible !important; z-index: 2147483647 !important; will-change: auto !important; }',
+          'html[data-hlf-anc="1"], body[data-hlf-anc="1"] { width: 100% !important; height: 100% !important;',
+          '  margin: 0 !important; padding: 0 !important; overflow: hidden !important; background: #070b0f !important; }',
+          '[data-hlf-anc="1"] > :not([data-hlf-anc="1"]):not([data-hlf-outer-game="1"]) {',
+          '  visibility: hidden !important; pointer-events: none !important; }',
+          'iframe[data-hlf-outer-game="1"] { display: block !important; visibility: visible !important;',
+          '  position: fixed !important; inset: 0 !important; margin: auto !important; transform: none !important;',
+          '  padding: 0 !important; border: 0 !important; min-width: 0 !important; min-height: 0 !important;',
+          '  max-width: none !important; max-height: none !important; width: 100vw !important; height: 100vh !important;',
+          '  height: 100dvh !important; opacity: 1 !important; z-index: 2147483640 !important;',
+          '  box-shadow: 0 0 0 100vmax #070b0f !important; background: #070b0f !important; }'
+        ].join('\n');
+      }
     } catch (e) {}
   }
 

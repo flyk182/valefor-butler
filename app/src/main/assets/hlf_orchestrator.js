@@ -575,7 +575,8 @@
     }
   }
 
-  async function handleResultToRaidList(timeoutMs) {
+  async function handleResultToRaidList(timeoutMs, preferHomeRaid) {
+    preferHomeRaid = !!preferHomeRaid;
     const deadline = Date.now() + (timeoutMs || 180000);
     let lastLoadingSkip = 0;
     let resultSkipLogged = false;
@@ -636,9 +637,26 @@
           }
         } else {
           let r = 'no_hit';
-          try { r = UI.tapLootToRaid(); } catch (ee) { r = 'err'; }
+          try {
+            r = UI.tapLootToRaid(preferHomeRaid);
+            if (!preferHomeRaid && r !== 'ok') {
+              // 无限池模式优先「前往团体战」；若当前实际是常驻结算页，再回退「前往团体战一览」。
+              const r2 = UI.tapLootToRaid(true);
+              if (r2 === 'ok') r = 'ok';
+            }
+          } catch (ee) { r = 'err'; }
           if (r !== 'ok') {
-            try { UI.clickText('前往团体战($|\\s)|前往團體戰($|\\s)|前往团体战一览|前往團體戰一覽|団体戦へ'); } catch (ee) {}
+            const homeRe = '^\\s*前\\s*往\\s*团\\s*体\\s*战\\s*一\\s*览\\s*(?:>>|››|»)?\\s*$|' +
+                           '^\\s*前\\s*往\\s*團\\s*體\\s*戰\\s*一\\s*覽\\s*(?:>>|››|»)?\\s*$';
+            const poolRe = '^\\s*前\\s*往\\s*团\\s*体\\s*战\\s*(?:>>|››|»)?\\s*$|' +
+                           '^\\s*前\\s*往\\s*團\\s*體\\s*戰\\s*(?:>>|››|»)?\\s*$|' +
+                           '^\\s*団\\s*体\\s*戦\\s*へ';
+            try {
+              const cr = UI.clickText(preferHomeRaid ? homeRe : poolRe);
+              if (!preferHomeRaid && cr !== 'ok') {
+                try { UI.clickText(homeRe); } catch (ee) {}
+              }
+            } catch (ee) {}
           }
           await sleep(220);
         }
@@ -666,6 +684,7 @@
   async function recoverToRaidList(reason, opts) {
     opts = opts || {};
     const teamIsReady = !!opts.teamIsReady;
+    const preferHomeRaid = !!opts.preferHomeRaid;
     const deadline = Date.now() + 180000;
     let lastNote = '';
     log('界面归位（' + reason + '）→ 目标：团体战救援列表', 'WARN');
@@ -681,6 +700,21 @@
       try { st = UI.screen(); } catch (e) { st = 'other'; }
       noteScreen(st);
       if (st === 'list') return 'list';
+      if (st === 'resume') {
+        let r = 'err';
+        try { r = UI.tapResumeBattle(); } catch (e) { r = 'err:' + stringifyErr(e); }
+        const rn = 'resume/重启:' + r;
+        if (rn !== lastNote) {
+          lastNote = rn;
+          log('界面归位：检测到「有出击中的战斗，要重启战斗吗？」→ 点「重启」：' + r, 'WARN');
+        }
+        await sleep(600);
+        continue;
+      }
+      if (st === 'battle') {
+        log('界面归位途中已回到战斗 → 交回主流程继续当前战斗', 'OK');
+        return 'battle';
+      }
       if (st === 'team') {
         // 参战/确认弹窗转场较慢时，归位途中可能已经落到编队页。
         // 团体战支援里这说明房间已经进成功，不能退回列表丢掉房间，交回主流程直接点「出击」。
@@ -702,7 +736,7 @@
           st === 'reward_warn' || st === 'info' || st === 'full' || st === 'join_fail' ||
           st === 'error' || st === 'confirm') {
         if (st === 'result' || st === 'score' || st === 'loot') {
-          if (await handleResultToRaidList(60000)) return true;
+          if (await handleResultToRaidList(60000, preferHomeRaid)) return true;
           continue;
         }
         await dismissSimple(st);
@@ -1073,13 +1107,23 @@
     let extraRpStreak = 0;
     let noRoomSince = 0;
     let pendingCost = 0;
+    let reconnectResumePending = !!cfg._resumeAfterReconnect;
+    let reconnectResumeAttempts = 0;
     const tag = extraMode ? 'EXTRA支援' : (poolMode ? '无限池支援' : '团体战支援');
+    const maxRounds = Math.max(0, Math.floor(Number(cfg.maxRounds) || 0));
+    const reachedRoundLimit = function () {
+      if (maxRounds > 0 && state.rounds >= maxRounds) {
+        log(tag + '：达到本次场数上限 ' + maxRounds + ' 场，停止', 'OK');
+        return true;
+      }
+      return false;
+    };
     const switchToExtra = async function (reason) {
       if (extraMode) return true;
       if (!fallbackExtra) return false;
       log(tag + '：' + reason + ' → 切换为仅 EXTRA 筛选，改刷 0 消耗 EXTRA 支援', 'OK');
       state.forceReconnect = true;
-      if (!(await recoverToRaidList(tag))) throw new Error(tag + '：转 EXTRA 时无法回到团体战救援列表');
+      if (!(await recoverToRaidList(tag, { preferHomeRaid: false }))) throw new Error(tag + '：转 EXTRA 时无法回到团体战救援列表');
       if (!(await ensureExtraFilter(tag))) throw new Error(tag + '：无法把筛选切换为仅 EXTRA');
       extraMode = true;
       extraFilterDone = true;
@@ -1141,8 +1185,52 @@
 
     while (true) {
       checkStop();
+      if (reachedRoundLimit()) return;
       let st = UI.screen();
       noteScreen(st);
+      if (st === 'resume') {
+        let rr = 'err';
+        try { rr = UI.tapResumeBattle(); } catch (e) { rr = 'err:' + stringifyErr(e); }
+        log('检测到「有出击中的战斗，要重启战斗吗？」→ 点「重启」：' + rr, 'WARN');
+        await sleep(700);
+        continue;
+      }
+      if (st === 'battle') {
+        log('当前已在战斗中 → 继续等待本场战斗结束');
+        const endStB = await battleLoop(true, tag);
+        noteScreen(endStB);
+        if (endStB === 'list' || await handleResultToRaidList(180000, !poolMode)) {
+          state.rounds++;
+          log(`完成第 ${state.rounds} 轮（已回到团体战救援列表）`, 'OK');
+          status({ rounds: state.rounds });
+          if (reachedRoundLimit()) return;
+        }
+        continue;
+      }
+      if (st === 'list' && reconnectResumePending) {
+        let rr0 = 'err';
+        try { rr0 = await UI.tapOwnJoinedRoom(); } catch (e) { rr0 = 'err:' + stringifyErr(e); }
+        if (rr0 === 'no_entry') {
+          reconnectResumePending = false;
+          log('掉线重连：列表里没有自己的参战中房间 → 按正常流程刷新选房', 'WARN');
+        } else if (rr0 === 'ok') {
+          reconnectResumePending = false;
+          log('掉线重连：发现自己的参战中房间 → 已点参战，返回原战斗', 'OK');
+          await sleep(600);
+          continue;
+        } else {
+          reconnectResumeAttempts++;
+          if (reconnectResumeAttempts === 1 || reconnectResumeAttempts % 10 === 0) {
+            log('掉线重连：点自己的参战中房间未成功（' + rr0 + '），继续重试', 'WARN');
+          }
+          if (reconnectResumeAttempts >= 40) {
+            reconnectResumePending = false;
+            log('掉线重连：多次未能回到原战斗 → 改为正常刷新选房', 'WARN');
+          }
+          await sleep(350);
+          continue;
+        }
+      }
       if (st === 'team') {
         let sr0 = 'err';
         try { sr0 = await UI.teamSortie(); } catch (e) { sr0 = 'err:' + stringifyErr(e); }
@@ -1165,10 +1253,11 @@
             await dismissSimple(afterTeam); await sleep(250); continue;
           }
           let endSt0 = await battleLoop(true, '团体战支援');
-          if (endSt0 === 'list' || await handleResultToRaidList(180000)) {
+          if (endSt0 === 'list' || await handleResultToRaidList(180000, !poolMode)) {
             state.rounds++;
             log(`完成第 ${state.rounds} 轮（已回到团体战救援列表）`, 'OK');
             status({ rounds: state.rounds });
+            if (reachedRoundLimit()) return;
           }
           continue;
         }
@@ -1187,7 +1276,7 @@
             st === 'reward_warn' || st === 'info' || st === 'full' || st === 'join_fail' ||
             st === 'error' || st === 'confirm') {
           if (st === 'result' || st === 'score' || st === 'loot') {
-            if (await handleResultToRaidList(180000)) continue;
+            if (await handleResultToRaidList(180000, !poolMode)) continue;
           } else {
             await dismissSimple(st);
           }
@@ -1199,7 +1288,7 @@
           await sleep(600);
           continue;
         }
-        if (!(await recoverToRaidList('当前界面 ' + st, { teamIsReady: true }))) {
+        if (!(await recoverToRaidList('当前界面 ' + st, { teamIsReady: true, preferHomeRaid: !poolMode }))) {
           throw new Error('无法回到团体战救援列表');
         }
         continue;
@@ -1416,12 +1505,14 @@
         state.rounds++;
         log(`完成第 ${state.rounds} 轮（已回到团体战救援列表）`, 'OK');
         status({ rounds: state.rounds });
+        if (reachedRoundLimit()) return;
         continue;
       }
-      if (await handleResultToRaidList(180000)) {
+      if (await handleResultToRaidList(180000, !poolMode)) {
         state.rounds++;
         log(`完成第 ${state.rounds} 轮（已回到团体战救援列表）`, 'OK');
         status({ rounds: state.rounds });
+        if (reachedRoundLimit()) return;
         continue;
       }
     }
@@ -1451,10 +1542,17 @@
         continue;
       }
       if (st === 'result' || st === 'score' || st === 'loot' || st === 'ended' || st === 'reward_warn' || st === 'info' || st === 'full' || st === 'join_fail' || st === 'error') {
-        await handleResultToRaidList(60000);
+        await handleResultToRaidList(60000, true);
         continue;
       }
       if (st === 'confirm') { await dismissSimple('confirm'); await sleep(250); continue; }
+      if (st === 'resume') {
+        let rr = 'err';
+        try { rr = UI.tapResumeBattle(); } catch (e) { rr = 'err:' + stringifyErr(e); }
+        log('团体战自发：检测到「有出击中的战斗，要重启战斗吗？」→ 点「重启」：' + rr, 'WARN');
+        await sleep(700);
+        continue;
+      }
       if (st === 'team') {
         try { UI.clickText('^\\s*もどる\\s*$|^\\s*戻る\\s*$|^\\s*返\\s*回\\s*$'); } catch (e) {}
         await sleep(500);
@@ -1492,7 +1590,7 @@
         lastNote = note;
         log('等待可操作界面：' + note, 'WARN');
       }
-      if (!(await recoverToRaidList('当前界面 ' + st))) return false;
+      if (!(await recoverToRaidList('当前界面 ' + st, { preferHomeRaid: true }))) return false;
     }
     return false;
   }
@@ -1578,7 +1676,7 @@
       noteScreen(st);
       if (st === 'list' || st === 'summon') return true;
       if (st === 'result' || st === 'score' || st === 'loot') {
-        if (await handleResultToRaidList(60000)) return true;
+        if (await handleResultToRaidList(60000, true)) return true;
         continue;
       }
       if (st === 'ended' || st === 'reward_warn' || st === 'info' || st === 'full' || st === 'join_fail' || st === 'error' || st === 'confirm') {
@@ -1609,9 +1707,54 @@
     log(`团体战自发：开始（${bossInfo[0]} / ${diffInfo[1]}）`);
     state.rounds = 0;
     status();
+    let selfResumeAttempts = 0;
 
     while (true) {
       checkStop();
+      let curSt = 'other';
+      try { curSt = UI.screen(); } catch (e) { curSt = 'other'; }
+      if (curSt === 'resume') {
+        let rr = 'err';
+        try { rr = UI.tapResumeBattle(); } catch (e) { rr = 'err:' + stringifyErr(e); }
+        log('团体战自发：检测到「有出击中的战斗，要重启战斗吗？」→ 点「重启」：' + rr, 'WARN');
+        await sleep(700);
+        continue;
+      }
+      if (curSt === 'battle') {
+        log('团体战自发：当前已在战斗中 → 继续等待本场战斗结束');
+        const endStB = await battleLoop(true, '团体战自发');
+        noteScreen(endStB);
+        if (await handleResultUntilSummon()) {
+          state.rounds++;
+          log(`完成第 ${state.rounds} 轮（已返回召唤列表）`, 'OK');
+          status({ rounds: state.rounds });
+        }
+        continue;
+      }
+      if (curSt === 'list' && cfg._resumeAfterReconnect) {
+        let rr0 = 'err';
+        try { rr0 = await UI.tapOwnJoinedRoom(); } catch (e) { rr0 = 'err:' + stringifyErr(e); }
+        if (rr0 === 'no_entry') {
+          cfg._resumeAfterReconnect = false;
+          log('掉线重连：列表里没有自己的参战中房间 → 按正常流程进入召唤列表', 'WARN');
+        } else if (rr0 === 'ok') {
+          cfg._resumeAfterReconnect = false;
+          log('掉线重连：发现自己的参战中房间 → 已点参战，返回原战斗', 'OK');
+          await sleep(600);
+          continue;
+        } else {
+          selfResumeAttempts++;
+          if (selfResumeAttempts === 1 || selfResumeAttempts % 10 === 0) {
+            log('掉线重连：点自己的参战中房间未成功（' + rr0 + '），继续重试', 'WARN');
+          }
+          if (selfResumeAttempts >= 40) {
+            cfg._resumeAfterReconnect = false;
+            log('掉线重连：多次未能回到原战斗 → 改为正常流程', 'WARN');
+          }
+          await sleep(350);
+          continue;
+        }
+      }
       if (!(await ensureSummonWindow(cfg, bossInfo, diffInfo))) throw new Error('未能进入团体战召唤列表');
       let sel = await selectSelfhostTarget(bossInfo, diffInfo);
       if (sel.status === 'limit') { log('挑战次数不足/目标剩余为 0 → 任务完成', 'OK'); return; }
@@ -2002,7 +2145,7 @@
         state.forceReconnect = true;
         const tag = 'EXTRA支援';
         const keep = state.rounds;
-        if (!(await recoverToRaidList(tag))) throw new Error(tag + '：转 EXTRA 时无法回到团体战救援列表');
+        if (!(await recoverToRaidList(tag, { preferHomeRaid: false }))) throw new Error(tag + '：转 EXTRA 时无法回到团体战救援列表');
         if (!(await ensureExtraFilter(tag))) throw new Error(tag + '：无法把筛选切换为仅 EXTRA（当前活动没有可用的 EXTRA 难度筛选）');
         await runSupport({
           poolSupport: true, extraOnly: true, maxPeople: Math.max(1, Number(cfg.maxPeople) || 2),
@@ -2017,6 +2160,8 @@
     let otherSince = 0;
     let infoSince = 0;
     let cycles = 0;
+    let poolResumePending = !!cfg._resumeAfterReconnect;
+    let poolResumeAttempts = 0;
     state.rounds = 0;
     status();
     while (true) {
@@ -2031,6 +2176,37 @@
         lastState = st;
         otherSince = 0;
         infoSince = 0;
+      }
+      if (st === 'resume') {
+        let rr = 'err';
+        try { rr = UI.tapResumeBattle(); } catch (e) { rr = 'err:' + stringifyErr(e); }
+        log('无限池自发：检测到「有出击中的战斗，要重启战斗吗？」→ 点「重启」：' + rr, 'WARN');
+        await sleep(700);
+        continue;
+      }
+      if (st === 'list' && poolResumePending) {
+        let rr0 = 'err';
+        try { rr0 = await UI.tapOwnJoinedRoom(); } catch (e) { rr0 = 'err:' + stringifyErr(e); }
+        if (rr0 === 'no_entry') {
+          poolResumePending = false;
+          log('掉线重连：列表里没有自己的参战中房间 → 按正常流程进行', 'WARN');
+        } else if (rr0 === 'ok') {
+          poolResumePending = false;
+          log('掉线重连：发现自己的参战中房间 → 已点参战，返回原战斗', 'OK');
+          await sleep(600);
+          continue;
+        } else {
+          poolResumeAttempts++;
+          if (poolResumeAttempts === 1 || poolResumeAttempts % 10 === 0) {
+            log('掉线重连：点自己的参战中房间未成功（' + rr0 + '），继续重试', 'WARN');
+          }
+          if (poolResumeAttempts >= 40) {
+            poolResumePending = false;
+            log('掉线重连：多次未能回到原战斗 → 改为正常流程', 'WARN');
+          }
+          await sleep(350);
+          continue;
+        }
       }
       if (st === 'limit') {
         const reason = poolShortfallReason() || '挑战次数不足';
@@ -2140,7 +2316,7 @@
             '^\\s*前\\s*往\\s*团\\s*体\\s*战\\s*(?:>>|››|»)?\\s*$|^\\s*前\\s*往\\s*團\\s*體\\s*戰\\s*(?:>>|››|»)?\\s*$|^\\s*団\\s*体\\s*戦\\s*へ',
             '获得道具·前往团体战', 'loot',
             ['list', 'summon', 'team', 'confirm', 'limit', 'result', 'rank', 'ap_popup', 'ap_qty', 'battle', 'full', 'info', 'rp'],
-            20000, UI.tapLootToRaid ? function () { return UI.tapLootToRaid(); } : null);
+            20000, UI.tapLootToRaid ? function () { return UI.tapLootToRaid(false); } : null);
         }
         continue;
       }
@@ -3160,8 +3336,41 @@
       else if (mode === 'pool_selfhost') await runPoolSelfhost(state.config);
       else if (mode === 'quest') await runQuest(state.config);
       else if (mode === 'reroll') await runReroll(state.config);
-      else throw new Error('未知模式：' + mode);
-      if (mode !== 'reroll') log('任务已停止', 'STOP');
+      else if (mode === 'daily_auto') {
+        if (!window.__hlfDailyAuto) throw new Error('自动日常脚本未注入');
+        const runner = window.__hlfDailyAuto.create({
+          log: function (msg, lv) { log(msg, lv || 'INFO'); },
+          checkStop: checkStop,
+          runRaidSupport: async function (rcfg) {
+            state.rounds = 0;
+            const c2 = Object.assign({ manualFilter: true, rescue: true, reconnect: true, maxPeople: 3, autoDrink: false }, rcfg || {});
+            await runSupport(c2);
+            return state.rounds;
+          },
+          closeBpPopup: function () { try { UI.closeBPPopup(); } catch (e) {} }
+        });
+        await runner.run(state.config);
+        status();
+      } else if (mode === 'auto_box') {
+        if (!window.__hlfAutoBox) throw new Error('自动抽 Box 脚本未注入');
+        const boxRunner = window.__hlfAutoBox.create({
+          log: function (msg, lv) { log('[自动抽Box] ' + msg, lv || 'INFO'); },
+          checkStop: checkStop,
+          goRaidList: async function () {
+            return await recoverToRaidList('自动抽Box', { preferHomeRaid: true, teamIsReady: true });
+          },
+          tapSummonEntry: function () { return UI.tapSummonEntry(); },
+          progress: function (rec, cost, reset) {
+            status({ rounds: rec && rec.boxes_drawn || 0, screen: '自动抽Box · 抽签器 ' + (cost == null ? '?' : cost) });
+          }
+        });
+        const boxOut = await boxRunner.run(state.config);
+        if (!boxOut.ok) throw new Error(boxOut.reason || '自动抽Box失败');
+        state.rounds = (boxOut.record && boxOut.record.boxes_drawn) || 0;
+        state.screen = '自动抽Box完成';
+        status({ rounds: state.rounds, screen: state.screen });
+      } else throw new Error('未知模式：' + mode);
+      if (mode !== 'reroll' && mode !== 'daily_auto' && mode !== 'auto_box') log('任务已停止', 'STOP');
     } catch (e) {
       if (stringifyErr(e) === '__STOP__') {
         log('已停止（用户点了停止）', 'STOP');
@@ -3318,7 +3527,9 @@
       return;
     }
     if (cmd.type === 'cacheProbe') {
-      ['raid', 'all'].forEach(function (scope) {
+      const reqScope = cmd.config && cmd.config.scope;
+      const scopes = (reqScope === 'all' || reqScope === 'raid') ? [reqScope] : ['raid', 'all'];
+      scopes.forEach(function (scope) {
         let info = null;
         try { info = getPreloadAssetManifest(scope); } catch (e) { info = { ok: false, error: stringifyErr(e) }; }
         callNative('onCacheProbe', [JSON.stringify(info || { ok: false, error: '未返回资源清单' }), scope]);

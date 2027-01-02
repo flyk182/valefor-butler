@@ -60,6 +60,17 @@ window.__hlfTeamInspectQuery = function(){
       {key:'crt',  baseFn:'getCritical',  equipFn:'getCriticalWithEquip',  ringFn:'getCriticalWithEquipAndRingAbility',  passiveFn:'getCriticalWithPassive',  eqValFn:'getCritical',  up:10007, down:20007}
     ];
     var WEAPON_STATE = {1:10031,2:10032,3:10033,4:10034,5:10035,6:10036,7:10037,8:10038,9:10039};
+    // 日服支持 3 把普通武器 + 1 把爱用武器；爱用武器/觉醒武器的 equipmentType
+    // 可能不是 1~9，此时按 weaponType 归入对应武器状态，避免兜底统计漏掉第 4 把。
+    function weaponStateId(eq) {
+      var et = null;
+      try { et = eq.mainMaster.getEquipmentType(); } catch(e) {}
+      var stid = WEAPON_STATE[et];
+      if (stid) return stid;
+      var wt = null;
+      try { wt = eq.mainMaster.getWeaponType(); } catch(e) {}
+      return WEAPON_STATE[wt] || 0;
+    }
 
     function getMod(name) {
       var wins = [window];
@@ -313,10 +324,7 @@ window.__hlfTeamInspectQuery = function(){
       var eqs = eqsOverride || c.equipments || [];
       for (var i=0; i<eqs.length; i++) {
         var eq = eqs[i];
-        var et = null;
-        try { et = eq.mainMaster.getEquipmentType(); } catch(e) {}
-        var stid = WEAPON_STATE[et];
-        if (!stid) continue;
+        var stid = weaponStateId(eq);
         var rawEq = callNumber(eq, def.eqValFn);
         if (rawEq === null) continue;
         // 与游戏源码一致：除 CRT 外，装备数值先乘装备条件系数；CRT 直接用原值。
@@ -324,7 +332,12 @@ window.__hlfTeamInspectQuery = function(){
         if (def.key !== 'crt') {
           try { condVal = c._getEquipConditionStatus(eq, rawEq); } catch(e) { condVal = rawEq; }
         }
-        try { eqSum += c._getPassiveStatus(condVal, states, stid, undefined); } catch(e) {}
+        if (stid) {
+          try { eqSum += c._getPassiveStatus(condVal, states, stid, undefined); }
+          catch(e) { eqSum += condVal; }
+        } else {
+          eqSum += condVal;
+        }
       }
       var t = base + eqSum + ringRaw;
       try { return numberOrNull(c._getPassiveStatus(t, states, def.up, def.down)); } catch(e) { return null; }
@@ -343,17 +356,19 @@ window.__hlfTeamInspectQuery = function(){
       eqs = eqs || [];
       for (var i=0; i<eqs.length; i++) {
         var eq = eqs[i];
-        var et = null;
-        try { et = eq.mainMaster.getEquipmentType(); } catch(e) {}
-        var stid = WEAPON_STATE[et];
-        if (!stid) continue;
+        var stid = weaponStateId(eq);
         var rawEq = callNumber(eq, def.eqValFn);
         if (rawEq === null) continue;
         var condVal = rawEq;
         if (def.key !== 'crt') {
           try { condVal = c._getEquipConditionStatus(eq, rawEq); } catch(e) { condVal = rawEq; }
         }
-        try { eqSum += c._getPassiveStatus(condVal, states, stid, undefined); } catch(e) {}
+        if (stid) {
+          try { eqSum += c._getPassiveStatus(condVal, states, stid, undefined); }
+          catch(e) { eqSum += condVal; }
+        } else {
+          eqSum += condVal;
+        }
       }
       return eqSum;
     }
@@ -498,9 +513,15 @@ window.__hlfTeamInspectQuery = function(){
         if (!nm) { try { nm = String(c.getName ? c.getName() : '').trim(); } catch(e) {} }
         var equips = null;
         try {
-          var cd = c.userData && c.userData.getCharacterCd ? c.userData.getCharacterCd() : null;
-          if (cd != null && info.deckModel && typeof info.deckModel.getEquipments === 'function') {
-            equips = info.deckModel.getEquipments(cd) || null;
+          // 优先使用角色当前完整装备列表（含日服第 4 把爱用武器）；
+          // 编队模型的 getEquipments(cd) 可能不含全部装备位，只作兜底。
+          if (c.equipments && c.equipments.length) {
+            equips = c.equipments;
+          } else {
+            var cd = c.userData && c.userData.getCharacterCd ? c.userData.getCharacterCd() : null;
+            if (cd != null && info.deckModel && typeof info.deckModel.getEquipments === 'function') {
+              equips = info.deckModel.getEquipments(cd) || null;
+            }
           }
         } catch(e) { equips = null; }
         rows.push(buildRow(c, i + 1, nm, equips));

@@ -1,3 +1,4 @@
+param([switch]$DebugBuild)
 $ErrorActionPreference = 'Stop'
 
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
@@ -28,7 +29,14 @@ $DexDir = Join-Path $Build 'dex'
 $Keystore = Join-Path $PSScriptRoot 'valefor-butler.keystore'
 $BaseApk = Join-Path $Build 'base.apk'
 $AlignedApk = Join-Path $Build 'aligned.apk'
-$OutApk = Join-Path $ProjectRoot 'ValeforButler-0.10.25.apk'
+if ($DebugBuild) {
+    $VersionName = '0.11.2-debug'
+    $VersionCode = '56'
+} else {
+    $VersionName = '0.11.2'
+    $VersionCode = '56'
+}
+$OutApk = Join-Path $ProjectRoot ("ValeforButler-{0}.apk" -f $VersionName)
 
 function Run-Step {
     param([string]$Name, [scriptblock]$Cmd)
@@ -41,6 +49,16 @@ function Run-Step {
     if ($code -ne 0) { throw "Step failed: $Name (exit $code)" }
 }
 
+if (-not $DebugBuild) {
+    $ManifestText = Get-Content -LiteralPath $Manifest -Raw
+    if ($ManifestText -notmatch ('android:versionName="' + [regex]::Escape($VersionName) + '"')) {
+        throw "AndroidManifest.xml 的 versionName 未同步为 $VersionName"
+    }
+    if ($ManifestText -notmatch ('android:versionCode="' + [regex]::Escape($VersionCode) + '"')) {
+        throw "AndroidManifest.xml 的 versionCode 未同步为 $VersionCode"
+    }
+}
+
 if (Test-Path $Build) {
     Get-ChildItem $Build -Force | Remove-Item -Recurse -Force
 }
@@ -51,7 +69,12 @@ Run-Step 'aapt2 compile resources' {
 }
 
 Run-Step 'aapt2 link' {
-    & $aapt2 link -o $BaseApk -I $AndroidJar --manifest $Manifest -R (Join-Path $Build 'res.zip') -A $Assets --java $Gen --min-sdk-version 24 --target-sdk-version 34 --version-code 37 --version-name 0.10.25 --auto-add-overlay
+    $LinkArgs = @('link', '-o', $BaseApk, '-I', $AndroidJar, '--manifest', $Manifest,
+        '-R', (Join-Path $Build 'res.zip'), '-A', $Assets, '--java', $Gen,
+        '--min-sdk-version', '24', '--target-sdk-version', '34',
+        '--version-code', $VersionCode, '--version-name', $VersionName, '--auto-add-overlay')
+    if ($DebugBuild) { $LinkArgs += @('--debug-mode', '--replace-version') }
+    & $aapt2 @LinkArgs
 }
 
 $RJava = Join-Path $Gen 'com\mitelove\valefor\butler\R.java'
@@ -93,6 +116,7 @@ Run-Step 'apksigner verify' {
 
 $fi = Get-Item $OutApk
 Write-Output ("OK -> {0} ({1} bytes)" -f $fi.FullName, $fi.Length)
+
 
 
 

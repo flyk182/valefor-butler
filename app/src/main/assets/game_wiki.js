@@ -735,13 +735,20 @@
         var attrC = Number(safeCall(mmC, 'getAttribute', 0));
         var statusC = Number(safeCall(mmC, 'getStatusType', 0));
         var raceC = Number(safeCall(mmC, 'getRace', 0));
+        var cwt1D = Number(safeCall(mmC, 'getWeaponType1', 0));
+        var cwt2D = Number(safeCall(mmC, 'getWeaponType2', 0));
+        var cwtLabelsD = [];
+        if (WEAPON_TYPE_LABELS[cwt1D]) cwtLabelsD.push(WEAPON_TYPE_LABELS[cwt1D]);
+        if (cwt2D > 0 && cwt2D !== cwt1D && WEAPON_TYPE_LABELS[cwt2D]) {
+          cwtLabelsD.push(WEAPON_TYPE_LABELS[cwt2D]);
+        }
         return JSON.stringify({
           ok: true, kind: 'character', id: numId,
           name: zhText(cnameDetailRaw),
           jpName: zhText(cnameDetailRaw) !== cnameDetailRaw ? cnameDetailRaw : '',
           rarityLabel: RARITY_LABELS[Number(safeCall(mmC, 'getRarity', 0))] || '',
           attr: ATTR_NAMES[attrC] || '无',
-          weaponLabel: WEAPON_TYPE_LABELS[Number(safeCall(mmC, 'getWeaponType1', 0))] || '',
+          weaponLabel: cwtLabelsD.join(' / '),
           statusTypeLabel: STATUS_TYPE_LABELS[statusC] || '',
           raceLabel: RACE_LABELS[raceC] || '',
           voiceActor: String(safeCall(mmC, 'getVoiceActor', '') || '').trim(),

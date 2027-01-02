@@ -9,6 +9,7 @@ import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
 import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -38,6 +39,7 @@ import android.text.style.RelativeSizeSpan;
 import android.text.style.StyleSpan;
 import android.util.TypedValue;
 import android.util.Base64;
+import android.util.Log;
 import android.util.LruCache;
 import android.view.Gravity;
 import android.view.LayoutInflater;
@@ -91,11 +93,16 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
 import java.security.MessageDigest;
+import java.security.PublicKey;
+import java.security.Signature;
+import java.security.spec.X509EncodedKeySpec;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -107,6 +114,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.InflaterInputStream;
 
@@ -176,12 +184,16 @@ public class MainActivity extends Activity {
     private Button raidTabSelfhost;
     private Button poolTabSelfhost;
     private Button poolTabSupport;
+    private Button poolTabBox;
     private LinearLayout supportBox;
     private LinearLayout selfhostBox;
     private LinearLayout questBox;
     private LinearLayout rerollBox;
     private LinearLayout poolSelfhostBox;
     private LinearLayout poolSupportBox;
+    private LinearLayout poolAutoBoxBox;
+    private LinearLayout dailyBox;
+    private final Map<String, android.widget.Switch> dailySwitches = new HashMap<>();
     private android.widget.Switch poolSelfFallbackSw;
     private boolean poolSelfFallback = true;
     private android.widget.Switch poolSupDrinkSw;
@@ -223,6 +235,8 @@ public class MainActivity extends Activity {
     private Button[] selfDiffBtns = new Button[6];
     private final int[] selfBossSel = new int[]{0};
     private int selfDiffIdx = 4;
+    private boolean teamFilterPrefsLoaded = false;
+    private String rrLastObjType = null;
     private TextView serverTag;
     private String currentServer = SERVER_JP;
     private boolean nightMode = false;
@@ -270,10 +284,17 @@ public class MainActivity extends Activity {
     private TextView cacheArrowTv;
     private TextView cacheStatusTv;
     private Button cacheDownloadBtn;
+    private Button cacheDialogCancelBtn;
+    private ProgressBar cacheDialogProgress;
     private CacheOptionViews cacheRaidV;
     private CacheOptionViews cacheAllV;
     private AlertDialog cacheDialog;
     private String cacheChosenScope = "raid";
+    private volatile boolean cacheManifestPending = false;
+    private volatile String cacheRunMessage = null;
+    private volatile String cacheRunMessageScope = null;
+    private volatile boolean cacheRunMessageOk = false;
+    private int cacheManifestSeq = 0;
     private volatile boolean cacheDoneRaid = false;
     private volatile boolean cacheDoneAll = false;
     private volatile boolean cacheProbeKnownRaid = false;
@@ -281,6 +302,12 @@ public class MainActivity extends Activity {
     private volatile String cacheProbeErrRaid = null;
     private volatile String cacheProbeErrAll = null;
     private volatile boolean cacheProbeTimedOut = false;
+    private volatile boolean cacheProbeTimedOutRaid = false;
+    private volatile boolean cacheProbeTimedOutAll = false;
+    private volatile boolean cacheProbeRaidRunning = false;
+    private volatile boolean cacheProbeAllRunning = false;
+    private volatile List<String> cacheUrlsRaid = null;
+    private volatile List<String> cacheUrlsAll = null;
     private volatile int cacheMissingRaid = -1;
     private volatile int cacheMissingAll = -1;
     private volatile long cacheMissingBytesRaid = -1;
@@ -364,6 +391,23 @@ public class MainActivity extends Activity {
             "https://api.github.com/repos/flyk182/valefor-butler/releases?per_page=1";
     private static final String APP_RELEASE_PAGE =
             "https://github.com/flyk182/valefor-butler/releases";
+    private static final String HOT_UPDATE_PUBLIC_KEY_BASE64 =
+            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfh/7jBhTyFqy+xGZLEf3hq3/1yhD1VEhoZfiJ/BAk85DyFwbdmrzhYy8eMjGzGPn5jtFEuPu7iYcos4rf6W5wg==";
+    private static final String HOT_UPDATE_REGION = "valefor-butler-android";
+    private static final String[] HOT_UPDATE_BASES = {
+            "https://raw.githubusercontent.com/flyk182/valefor-butler/main/hot_update",
+            "https://cdn.jsdelivr.net/gh/flyk182/valefor-butler@main/hot_update",
+            "https://fastly.jsdelivr.net/gh/flyk182/valefor-butler@main/hot_update"
+    };
+    private static final String[] HOT_UPDATE_FILES = {
+            "hlf_hook.js", "hlf_helpers.js", "hlf_mobile_ext.js", "team_inspect.js",
+            "game_wiki.js", "hlf_daily.js", "hlf_autobox.js", "hlf_orchestrator.js",
+            "hlf_relay.js", "canvas_fit.js"
+    };
+    private volatile boolean hotUpdateBusy = false;
+    private volatile boolean usingHotUpdate = false;
+    private volatile String hotUpdateActiveVersion = "";
+    private volatile File hotUpdateActiveDir = null;
     private volatile boolean appUpdateDownloading = false;
     private volatile boolean appUpdateDownloadCancel = false;
     private volatile HttpURLConnection appUpdateConn = null;
@@ -447,15 +491,21 @@ public class MainActivity extends Activity {
     private final SimpleDateFormat timeFmt = new SimpleDateFormat("HH:mm:ss", Locale.CHINA);
     private int logLineCount = 0;
     private static final int MAX_LOG_LINES = 300;
+    private boolean debuggable = false;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        debuggable = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        if (debuggable) {
+            WebView.setWebContentsDebuggingEnabled(true);
+        }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (Build.VERSION.SDK_INT >= 21) {
             getWindow().setStatusBarColor(Color.parseColor("#0B0E14"));
         }
+        refreshHotUpdateState();
         loadScripts();
         loadRerollData();
         assetCacheDir = new File(getFilesDir(), "asset_cache");
@@ -825,6 +875,7 @@ public class MainActivity extends Activity {
         applySwitchTheme(poolSelfFallbackSw);
         applySwitchTheme(poolSupDrinkSw);
         applySwitchTheme(poolSupFallbackSw);
+        for (android.widget.Switch dsw : dailySwitches.values()) applySwitchTheme(dsw);
         EditText[] poolEds = new EditText[]{etPoolPeople, etPoolLow, etPoolHigh};
         for (int i = 0; i < poolEds.length; i++) {
             if (poolEds[i] != null) {
@@ -1103,8 +1154,422 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {}
     }
 
+    private static class HotUpdateManifest {
+        JSONObject json;
+        byte[] bytes;
+        String sigText;
+        String base;
+    }
+
+    private void refreshHotUpdateState() {
+        String bundled = getCurrentAppVersionName();
+        File root = new File(getFilesDir(), "hot_update");
+        File active = new File(root, "active");
+        File previous = new File(root, "previous");
+        JSONObject manifest = verifyHotUpdateDir(active);
+        if (manifest == null && previous.isDirectory()) {
+            JSONObject prev = verifyHotUpdateDir(previous);
+            if (prev != null) {
+                deleteTreeQuietly(active);
+                if (previous.renameTo(active)) manifest = prev;
+            }
+        }
+        if (manifest != null) {
+            String v = manifest.optString("version", "").trim();
+            if (!v.isEmpty() && compareVersionNames(v, bundled) >= 0) {
+                usingHotUpdate = true;
+                hotUpdateActiveVersion = v;
+                hotUpdateActiveDir = active;
+                return;
+            }
+        }
+        usingHotUpdate = false;
+        hotUpdateActiveVersion = bundled;
+        hotUpdateActiveDir = null;
+    }
+
+    private String hotUpdateStatusText() {
+        String appV = getCurrentAppVersionName();
+        if (usingHotUpdate) {
+            return "当前脚本：热更新 v" + hotUpdateActiveVersion + "（App 壳 v" + appV
+                    + "）。更新日常、抽 Box 等脚本无需重装 APK。";
+        }
+        return "当前脚本：内置 v" + appV
+                + "。更新日常、抽 Box 等脚本无需重装 APK，只改 Java 功能才需安装新版。";
+    }
+
+    private boolean isHotUpdateFile(String name) {
+        if (name == null) return false;
+        for (String f : HOT_UPDATE_FILES) {
+            if (f.equals(name)) return true;
+        }
+        return false;
+    }
+
+    private JSONObject verifyHotUpdateDir(File dir) {
+        try {
+            if (dir == null || !dir.isDirectory()) return null;
+            File manifestFile = new File(dir, "manifest.json");
+            File sigFile = new File(dir, "manifest.sig");
+            if (!manifestFile.isFile() || !sigFile.isFile()) return null;
+            byte[] manifestBytes = hotReadFileLimited(manifestFile, 512 * 1024);
+            byte[] sigBytes = hotReadFileLimited(sigFile, 32 * 1024);
+            if (manifestBytes == null || sigBytes == null) return null;
+            String sigText = new String(sigBytes, StandardCharsets.UTF_8).trim();
+            if (!verifyHotUpdateSignature(manifestBytes, sigText)) return null;
+            JSONObject manifest = new JSONObject(new String(manifestBytes, StandardCharsets.UTF_8));
+            if (!HOT_UPDATE_REGION.equals(manifest.optString("region", ""))) return null;
+            String version = manifest.optString("version", "").trim();
+            if (version.isEmpty()) return null;
+            String minApp = manifest.optString("minAppVersion", "").trim();
+            if (!minApp.isEmpty() && compareVersionNames(minApp, getCurrentAppVersionName()) > 0) {
+                return null;
+            }
+            JSONObject files = manifest.optJSONObject("files");
+            if (files == null || files.length() != HOT_UPDATE_FILES.length) return null;
+            for (String name : HOT_UPDATE_FILES) {
+                JSONObject meta = files.optJSONObject(name);
+                if (meta == null) return null;
+                File f = new File(dir, name);
+                if (!f.isFile()) return null;
+                long size = meta.optLong("size", -1L);
+                if (size < 0 || size != f.length()) return null;
+                String expected = meta.optString("sha256", "").trim();
+                if (expected.isEmpty() || !expected.equalsIgnoreCase(hotSha256Hex(f))) return null;
+            }
+            return manifest;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private boolean verifyHotUpdateSignature(byte[] manifestBytes, String sigText) {
+        try {
+            byte[] pubDer = Base64.decode(HOT_UPDATE_PUBLIC_KEY_BASE64, Base64.DEFAULT);
+            PublicKey pub = KeyFactory.getInstance("EC")
+                    .generatePublic(new X509EncodedKeySpec(pubDer));
+            Signature sig = Signature.getInstance("SHA256withECDSA");
+            sig.initVerify(pub);
+            sig.update(manifestBytes);
+            return sig.verify(Base64.decode(sigText, Base64.DEFAULT));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private byte[] hotReadFileLimited(File f, int maxBytes) {
+        FileInputStream in = null;
+        try {
+            long len = f.length();
+            if (len <= 0 || len > maxBytes) return null;
+            in = new FileInputStream(f);
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            int total = 0;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > maxBytes) return null;
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (in != null) try { in.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    private String hotSha256Hex(File f) {
+        byte[] data = hotReadFileLimited(f, 16 * 1024 * 1024);
+        return data == null ? "" : hotSha256Hex(data);
+    }
+
+    private String hotSha256Hex(byte[] data) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] dig = md.digest(data);
+            StringBuilder sb = new StringBuilder(dig.length * 2);
+            for (byte b : dig) sb.append(String.format(Locale.ROOT, "%02x", b & 0xff));
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private void hotDeleteTree(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] children = f.listFiles();
+            if (children != null) {
+                for (File c : children) hotDeleteTree(c);
+            }
+        }
+        try { f.delete(); } catch (Exception ignored) {}
+    }
+
+    private void deleteTreeQuietly(File f) {
+        hotDeleteTree(f);
+    }
+
+    private void hotWriteBytes(File f, byte[] data) throws IOException {
+        File parent = f.getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+        FileOutputStream out = new FileOutputStream(f);
+        try {
+            out.write(data);
+        } finally {
+            try { out.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    private byte[] hotUpdateHttpGetBytes(String urlStr, int maxBytes) {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(urlStr);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(20000);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("User-Agent",
+                    "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36");
+            conn.setRequestProperty("Accept", "application/json,text/plain,*/*");
+            int status = conn.getResponseCode();
+            if (status < 200 || status >= 300) return null;
+            InputStream in = conn.getInputStream();
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            int total = 0;
+            try {
+                while ((n = in.read(buf)) > 0) {
+                    total += n;
+                    if (total > maxBytes) return null;
+                    bos.write(buf, 0, n);
+                }
+            } finally {
+                try { in.close(); } catch (Exception ignored) {}
+            }
+            return bos.toByteArray();
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (conn != null) try { conn.disconnect(); } catch (Exception ignored) {}
+        }
+    }
+
+    private HotUpdateManifest fetchHotUpdateManifest() {
+        for (String base : HOT_UPDATE_BASES) {
+            byte[] manifestBytes = hotUpdateHttpGetBytes(base + "/manifest.json", 512 * 1024);
+            if (manifestBytes == null) continue;
+            byte[] sigBytes = hotUpdateHttpGetBytes(base + "/manifest.sig", 32 * 1024);
+            if (sigBytes == null) continue;
+            String sigText = new String(sigBytes, StandardCharsets.UTF_8).trim();
+            if (!verifyHotUpdateSignature(manifestBytes, sigText)) continue;
+            try {
+                JSONObject json = new JSONObject(new String(manifestBytes, StandardCharsets.UTF_8));
+                if (!HOT_UPDATE_REGION.equals(json.optString("region", ""))) continue;
+                String version = json.optString("version", "").trim();
+                if (version.isEmpty()) continue;
+                HotUpdateManifest hm = new HotUpdateManifest();
+                hm.json = json;
+                hm.bytes = manifestBytes;
+                hm.sigText = sigText;
+                hm.base = base;
+                return hm;
+            } catch (Exception ignored) {}
+        }
+        return null;
+    }
+
+    private String readBundledAssetText(String f) throws IOException {
+        InputStream in = getAssets().open(f);
+        try {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+        } finally {
+            try { in.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    private String readHotUpdateScriptText(String f) {
+        if (!usingHotUpdate || hotUpdateActiveDir == null || !isHotUpdateFile(f)) return null;
+        try {
+            File file = new File(hotUpdateActiveDir, f);
+            if (!file.isFile()) return null;
+            byte[] bytes = hotReadFileLimited(file, 16 * 1024 * 1024);
+            if (bytes == null) return null;
+            return new String(bytes, StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void checkAndRunHotUpdate(final Button btn, final TextView statusTv) {
+        if (hotUpdateBusy) {
+            Toast.makeText(this, "正在处理脚本热更新，请稍候", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (scriptRunning) {
+            Toast.makeText(this, "请先停止当前运行中的任务，再执行脚本热更新", Toast.LENGTH_LONG).show();
+            return;
+        }
+        hotUpdateBusy = true;
+        if (btn != null) {
+            btn.setEnabled(false);
+            btn.setText("检查中…");
+        }
+        if (cacheExecutor == null) {
+            hotUpdateBusy = false;
+            if (btn != null) { btn.setEnabled(true); btn.setText("检查热更新"); }
+            Toast.makeText(this, "当前无法执行脚本热更新，请稍后再试", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        cacheExecutor.execute(new Runnable() {
+            @Override public void run() {
+                String errMsg = null;
+                String okMsg = "";
+                boolean updated = false;
+                File root = new File(getFilesDir(), "hot_update");
+                File stage = null;
+                try {
+                    HotUpdateManifest hm = fetchHotUpdateManifest();
+                    if (hm == null) throw new IOException("热更新源不可用或验签失败");
+                    String minApp = hm.json.optString("minAppVersion", "").trim();
+                    if (!minApp.isEmpty()
+                            && compareVersionNames(minApp, getCurrentAppVersionName()) > 0) {
+                        throw new IOException("需要先安装新版 App v" + minApp + " 后再更新脚本");
+                    }
+                    final String version = hm.json.optString("version", "").trim();
+                    if (version.isEmpty()) throw new IOException("清单缺少版本号");
+                    if (compareVersionNames(version, hotUpdateActiveVersion) <= 0) {
+                        okMsg = "脚本已是最新版本 v" + hotUpdateActiveVersion;
+                    } else {
+                        if (!root.exists() && !root.mkdirs()) throw new IOException("无法创建热更新目录");
+                        stage = new File(root, "stage_" + System.currentTimeMillis());
+                        if (!stage.mkdirs()) throw new IOException("无法创建暂存目录");
+                        hotWriteBytes(new File(stage, "manifest.json"), hm.bytes);
+                        hotWriteBytes(new File(stage, "manifest.sig"),
+                                hm.sigText.getBytes(StandardCharsets.UTF_8));
+                        JSONObject files = hm.json.optJSONObject("files");
+                        if (files == null) throw new IOException("清单缺少 files");
+                        for (String name : HOT_UPDATE_FILES) {
+                            JSONObject meta = files.optJSONObject(name);
+                            if (meta == null) throw new IOException("清单缺少文件 " + name);
+                            byte[] data = null;
+                            for (String base : new String[]{hm.base, HOT_UPDATE_BASES[0], HOT_UPDATE_BASES[1], HOT_UPDATE_BASES[2]}) {
+                                data = hotUpdateHttpGetBytes(base + "/files/" + name, 16 * 1024 * 1024);
+                                if (data != null) break;
+                            }
+                            if (data == null) throw new IOException("下载失败：" + name);
+                            if (meta.optLong("size", -1L) != data.length) {
+                                throw new IOException("文件大小不匹配：" + name);
+                            }
+                            String expected = meta.optString("sha256", "").trim();
+                            if (expected.isEmpty() || !expected.equalsIgnoreCase(hotSha256Hex(data))) {
+                                throw new IOException("文件校验失败：" + name);
+                            }
+                            hotWriteBytes(new File(stage, name), data);
+                        }
+                        if (verifyHotUpdateDir(stage) == null) {
+                            throw new IOException("热更新包整体校验失败");
+                        }
+                        File active = new File(root, "active");
+                        File previous = new File(root, "previous");
+                        deleteTreeQuietly(previous);
+                        if (active.exists() && !active.renameTo(previous)) {
+                            throw new IOException("无法备份旧脚本目录");
+                        }
+                        if (!stage.renameTo(active)) {
+                            if (previous.exists() && !active.exists()) previous.renameTo(active);
+                            throw new IOException("无法切换新脚本目录");
+                        }
+                        stage = null;
+                        updated = true;
+                        okMsg = "脚本热更新成功：v" + version + "，正在刷新游戏";
+                    }
+                } catch (Exception e) {
+                    errMsg = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                } finally {
+                    if (stage != null) deleteTreeQuietly(stage);
+                }
+                final String finalErr = errMsg;
+                final String finalOk = okMsg;
+                final boolean finalUpdated = updated;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        hotUpdateBusy = false;
+                        if (btn != null) {
+                            btn.setEnabled(true);
+                            btn.setText("检查热更新");
+                        }
+                        if (finalErr != null) {
+                            appendLog("ERR", "脚本热更新失败：" + finalErr);
+                            Toast.makeText(MainActivity.this,
+                                    "脚本热更新失败：" + finalErr, Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        appendLog("OK", finalOk);
+                        Toast.makeText(MainActivity.this, finalOk, Toast.LENGTH_LONG).show();
+                        if (finalUpdated) {
+                            refreshHotUpdateState();
+                            loadScripts();
+                            if (statusTv != null) statusTv.setText(hotUpdateStatusText());
+                            reloadGamePage();
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private void rollbackHotUpdate(final TextView statusTv) {
+        if (hotUpdateBusy) {
+            Toast.makeText(this, "正在处理脚本热更新，请稍候", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (scriptRunning) {
+            Toast.makeText(this, "请先停止当前运行中的任务，再回滚脚本", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (!usingHotUpdate) {
+            Toast.makeText(this, "当前使用的是内置脚本，没有可回滚的热更新", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        File root = new File(getFilesDir(), "hot_update");
+        File active = new File(root, "active");
+        File previous = new File(root, "previous");
+        if (previous.isDirectory() && verifyHotUpdateDir(previous) != null) {
+            File old = new File(root, "rollback_tmp");
+            deleteTreeQuietly(old);
+            if (active.exists() && !active.renameTo(old)) {
+                Toast.makeText(this, "回滚失败：无法移动当前脚本", Toast.LENGTH_LONG).show();
+                return;
+            }
+            if (!previous.renameTo(active)) {
+                if (old.exists() && !active.exists()) old.renameTo(active);
+                Toast.makeText(this, "回滚失败：无法恢复上一版脚本", Toast.LENGTH_LONG).show();
+                return;
+            }
+            deleteTreeQuietly(old);
+        } else {
+            deleteTreeQuietly(active);
+        }
+        refreshHotUpdateState();
+        loadScripts();
+        if (statusTv != null) statusTv.setText(hotUpdateStatusText());
+        appendLog("OK", "已回滚脚本，当前脚本 v" + hotUpdateActiveVersion);
+        Toast.makeText(this, "已回滚脚本，当前脚本 v" + hotUpdateActiveVersion,
+                Toast.LENGTH_LONG).show();
+        reloadGamePage();
+    }
+
     private void loadScripts() {
-        String[] files = {"hlf_hook.js", "hlf_helpers.js", "hlf_mobile_ext.js", "team_inspect.js", "official_wiki_zh.js", "wiki_zh_text.js", "game_wiki.js", "hlf_orchestrator.js"};
+        String[] files = {"hlf_hook.js", "hlf_helpers.js", "hlf_mobile_ext.js", "team_inspect.js", "official_wiki_zh.js", "wiki_zh_text.js", "game_wiki.js", "hlf_daily.js", "hlf_autobox.js", "hlf_orchestrator.js"};
         scriptBodies.clear();
         officialWikiZhScript = "";
         wikiZhTextScript = "";
@@ -1117,15 +1582,8 @@ public class MainActivity extends Activity {
                 boolean isWikiText = "wiki_zh_text.js".equals(f);
                 if (isOfficialDict) js = readCachedWikiDict();
                 else if (isWikiText) js = readCachedWikiText();
-                if (js == null) {
-                    InputStream in = getAssets().open(f);
-                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                    byte[] buf = new byte[8192];
-                    int n;
-                    while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
-                    in.close();
-                    js = new String(bos.toByteArray(), StandardCharsets.UTF_8);
-                }
+                if (js == null) js = readHotUpdateScriptText(f);
+                if (js == null) js = readBundledAssetText(f);
                 js = js.replace("</script", "<\\/script");
                 if (isOfficialDict) officialWikiZhScript = js;
                 else if (isWikiText) wikiZhTextScript = js;
@@ -1138,38 +1596,25 @@ public class MainActivity extends Activity {
         }
         injectedScripts = sb.toString();
         try {
-            InputStream in = getAssets().open("hlf_relay.js");
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            byte[] buf = new byte[4096];
-            int n;
-            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
-            in.close();
-            relayScript = new String(bos.toByteArray(), StandardCharsets.UTF_8)
-                    .replace("</script", "<\\/script");
+            String js = readHotUpdateScriptText("hlf_relay.js");
+            if (js == null) js = readBundledAssetText("hlf_relay.js");
+            relayScript = js.replace("</script", "<\\/script");
         } catch (Exception e) {
             relayScript = "";
             appendLog("ERR", "读取桥接转发脚本失败：" + e.getMessage());
         }
         try {
-            InputStream in = getAssets().open("canvas_fit.js");
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
-            in.close();
-            canvasFitScript = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+            String js = readHotUpdateScriptText("canvas_fit.js");
+            if (js == null) js = readBundledAssetText("canvas_fit.js");
+            canvasFitScript = js;
         } catch (Exception e) {
             canvasFitScript = "";
             appendLog("ERR", "读取画布适配脚本失败：" + e.getMessage());
         }
         try {
-            InputStream in = getAssets().open("team_inspect.js");
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
-            in.close();
-            teamInspectScript = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+            String js = readHotUpdateScriptText("team_inspect.js");
+            if (js == null) js = readBundledAssetText("team_inspect.js");
+            teamInspectScript = js;
         } catch (Exception e) {
             teamInspectScript = "";
             appendLog("ERR", "读取队伍检视脚本失败：" + e.getMessage());
@@ -1247,7 +1692,9 @@ public class MainActivity extends Activity {
         // 只认游戏/DMM/EROLABS 自己域名，绝不能误伤推特分享按钮等外站 iframe
         boolean knownHost = host.contains("dmm.co.jp") || host.contains("dmm.com")
                 || host.contains("ero-labs") || host.contains("erolabs")
-                || host.contains("cravesaga") || host.contains("crave-saga");
+                || host.contains("cravesaga") || host.contains("crave-saga")
+                || host.contains("johren.games")
+                || host.endsWith(".cloudfront.net");
         if (!knownHost) return false;
         String base = host + path;
         // 只认真正的游戏入口页，不能再按域名里带 crave-saga 一刀切：
@@ -1260,6 +1707,15 @@ public class MainActivity extends Activity {
     }
 
     // DMM 外层壳页 / osapi 中间页 / artemis 游戏页：提前注入画布适配，避免桌面页面被缩成一条
+    private boolean isEroWrapper(String url) {
+        try {
+            Uri u = Uri.parse(url);
+            String host = u.getHost() == null ? "" : u.getHost().toLowerCase(Locale.ROOT);
+            return host.contains("ero-labs") || host.contains("erolabs");
+        } catch (Exception ignored) {}
+        return false;
+    }
+
     private boolean isDmmFrameHtml(String url) {
         try {
             Uri u = Uri.parse(url);
@@ -1391,7 +1847,7 @@ public class MainActivity extends Activity {
                 lastUrl = url;
                 injectCanvasFit(view);
                 if (isGameHtml(url)) injectBridgeScripts(view);
-                else if (isDmmFrameHtml(url)) injectRelayScript(view);
+                else if (isDmmFrameHtml(url) || isEroWrapper(url)) injectRelayScript(view);
                 maybeCapturePendingLogin(url);
                 maybeRestorePendingLocalStorage(url);
                 view.postDelayed(new Runnable() {
@@ -1494,6 +1950,10 @@ public class MainActivity extends Activity {
 
         @Override
         public boolean onConsoleMessage(android.webkit.ConsoleMessage cm) {
+            if (debuggable && cm != null) {
+                String src = cm.sourceId() == null ? "" : cm.sourceId();
+                Log.i("ValeforButlerJS", cm.message() + (src.isEmpty() ? "" : " @" + src + ":" + cm.lineNumber()));
+            }
             // 脚本日志统一走 AndroidBridge.log，这里不再重复追加 [JS] 行
             return true;
         }
@@ -1584,7 +2044,13 @@ public class MainActivity extends Activity {
                     }
                     appendLog("OK", "掉线重连：页面已刷新，自动继续上次任务（"
                             + modeDisplayName(lastStartMode) + "）");
-                    sendCommand("start", lastStartMode, lastStartConfigJson);
+                    String resumeCfg = lastStartConfigJson;
+                    try {
+                        JSONObject o = new JSONObject(lastStartConfigJson);
+                        o.put("_resumeAfterReconnect", true);
+                        resumeCfg = o.toString();
+                    } catch (Exception ignored) {}
+                    sendCommand("start", lastStartMode, resumeCfg);
                     updateRunControls(true);
                 }
             });
@@ -1620,40 +2086,50 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void onPreloadManifest(String infoJson, String scope) {
+            cacheManifestPending = false;
+            final String safeScope = "all".equals(scope) ? "all" : "raid";
+            final String cn = "all".equals(safeScope) ? "全量静态资源" : "战斗/RAID 核心资源";
             try {
                 JSONObject info = new JSONObject(infoJson == null ? "{}" : infoJson);
                 if (!info.optBoolean("ok", false)) {
-                    appendLog("ERR", "读取资源清单失败：" + info.optString("error", "未知错误"));
-                    updateCacheIdleUi(dirSize(assetCacheDir));
+                    String err = info.optString("error", "未知错误");
+                    appendLog("ERR", "读取资源清单失败：" + err);
+                    finishCacheDialogRun(safeScope, false, "读取资源清单失败：" + err);
                     return;
                 }
                 JSONArray arr = info.optJSONArray("urls");
                 List<String> urls = new ArrayList<>();
+                HashSet<String> seen = new HashSet<>();
                 if (arr != null) {
                     for (int i = 0; i < arr.length(); i++) {
                         String u = arr.optString(i, "");
-                        if ((u.startsWith("http://") || u.startsWith("https://")) && !urls.contains(u)) urls.add(u);
+                        if ((u.startsWith("http://") || u.startsWith("https://")) && seen.add(u)) urls.add(u);
                     }
                 }
-                String cn = "all".equals(scope) ? "全量静态资源" : "战斗/RAID 核心资源";
                 if (urls.isEmpty()) {
                     appendLog("WARN", cn + "清单里没有可下载的资源");
-                    updateCacheIdleUi(dirSize(assetCacheDir));
+                    finishCacheDialogRun(safeScope, false, cn + "清单里没有可下载的资源");
                     return;
                 }
+                if ("all".equals(safeScope)) cacheUrlsAll = urls;
+                else cacheUrlsRaid = urls;
                 appendLog("OK", "已读取" + cn + "清单：" + urls.size() + " 项，约 " + formatBytes(info.optLong("totalSizeBytes", 0)));
                 int missing = countMissingCache(urls);
                 if (missing == 0) {
-                    markCacheDone(scope == null || scope.isEmpty() ? "raid" : scope, true);
+                    markCacheDone(safeScope, true);
                     appendLog("OK", "当前资源已下载完毕（" + cn + "），无需继续下载");
-                    Toast.makeText(MainActivity.this, "当前资源已下载完毕", Toast.LENGTH_SHORT).show();
-                    updateCacheIdleUi(dirSize(assetCacheDir));
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            Toast.makeText(MainActivity.this, "当前资源已下载完毕", Toast.LENGTH_SHORT).show();
+                        }
+                    });
+                    finishCacheDialogRun(safeScope, true, "当前资源已下载完毕");
                     return;
                 }
-                MainActivity.this.startAssetPreload(urls, scope == null || scope.isEmpty() ? "raid" : scope);
+                MainActivity.this.startAssetPreload(urls, safeScope);
             } catch (Exception e) {
                 appendLog("ERR", "解析资源清单失败：" + e.getMessage());
-                updateCacheIdleUi(dirSize(assetCacheDir));
+                finishCacheDialogRun(safeScope, false, "解析资源清单失败：" + e.getMessage());
             }
         }
 
@@ -1661,6 +2137,13 @@ public class MainActivity extends Activity {
         public void onCacheProbe(String infoJson, String scope) {
             try {
                 final String safeScope = "all".equals(scope) ? "all" : "raid";
+                if ("all".equals(safeScope)) {
+                    cacheProbeAllRunning = false;
+                    cacheProbeTimedOutAll = false;
+                } else {
+                    cacheProbeRaidRunning = false;
+                    cacheProbeTimedOutRaid = false;
+                }
                 JSONObject info = new JSONObject(infoJson == null ? "{}" : infoJson);
                 if (!info.optBoolean("ok", false)) {
                     String err = info.optString("error", "未知错误");
@@ -1669,9 +2152,11 @@ public class MainActivity extends Activity {
                     if ("all".equals(safeScope)) {
                         if (!msg.equals(cacheProbeErrAll)) appendLog("WARN", msg);
                         cacheProbeErrAll = msg;
+                        cacheUrlsAll = null;
                     } else {
                         if (!msg.equals(cacheProbeErrRaid)) appendLog("WARN", msg);
                         cacheProbeErrRaid = msg;
+                        cacheUrlsRaid = null;
                     }
                     runOnUiThread(new Runnable() {
                         @Override public void run() { updateCacheDialogState(); }
@@ -1682,10 +2167,11 @@ public class MainActivity extends Activity {
                 JSONArray sizeArr = info.optJSONArray("urlSizes");
                 List<String> urls = new ArrayList<>();
                 List<Long> sizes = new ArrayList<>();
+                HashSet<String> seen = new HashSet<>();
                 if (arr != null) {
                     for (int i = 0; i < arr.length(); i++) {
                         String u = arr.optString(i, "");
-                        if ((u.startsWith("http://") || u.startsWith("https://")) && !urls.contains(u)) {
+                        if ((u.startsWith("http://") || u.startsWith("https://")) && seen.add(u)) {
                             urls.add(u);
                             sizes.add(sizeArr != null ? sizeArr.optLong(i, 0L) : 0L);
                         }
@@ -1693,15 +2179,20 @@ public class MainActivity extends Activity {
                 }
                 if (urls.isEmpty()) {
                     String msg = "资源清单里没有可下载的资源";
-                    if ("all".equals(safeScope)) cacheProbeErrAll = msg;
-                    else cacheProbeErrRaid = msg;
+                    if ("all".equals(safeScope)) { cacheProbeErrAll = msg; cacheUrlsAll = null; }
+                    else { cacheProbeErrRaid = msg; cacheUrlsRaid = null; }
                     runOnUiThread(new Runnable() {
                         @Override public void run() { updateCacheDialogState(); }
                     });
                     return;
                 }
-                if ("all".equals(safeScope)) cacheProbeErrAll = null;
-                else cacheProbeErrRaid = null;
+                if ("all".equals(safeScope)) {
+                    cacheProbeErrAll = null;
+                    cacheUrlsAll = urls;
+                } else {
+                    cacheProbeErrRaid = null;
+                    cacheUrlsRaid = urls;
+                }
                 long[] missingStat = inspectMissingCache(urls, sizes);
                 final int missing = (int) missingStat[0];
                 final long missingBytes = missingStat[1];
@@ -1733,9 +2224,10 @@ public class MainActivity extends Activity {
             try {
                 JSONArray arr = new JSONArray(urlsJson == null ? "[]" : urlsJson);
                 List<String> urls = new ArrayList<>();
+                HashSet<String> seen = new HashSet<>();
                 for (int i = 0; i < arr.length(); i++) {
                     String u = arr.optString(i, "");
-                    if ((u.startsWith("http://") || u.startsWith("https://")) && !urls.contains(u)) {
+                    if ((u.startsWith("http://") || u.startsWith("https://")) && seen.add(u)) {
                         urls.add(u);
                     }
                 }
@@ -1806,6 +2298,8 @@ public class MainActivity extends Activity {
         if ("pool_support".equals(mode)) return "无限池支援";
         if ("quest".equals(mode)) return "关卡连战";
         if ("reroll".equals(mode)) return "能力锻造";
+        if ("auto_box".equals(mode)) return "自动抽 Box";
+        if ("daily_auto".equals(mode)) return "自动日常";
         return String.valueOf(mode);
     }
 
@@ -1986,6 +2480,7 @@ public class MainActivity extends Activity {
         }
         panel.setVisibility(View.VISIBLE);
         updateEdgeSwipeCatcher();
+        scrollLogToBottom();
         panel.animate().cancel();
         panel.setTranslationX(-(panelWidth() + dp(8)));
         panel.animate().translationX(0f).setDuration(200)
@@ -2537,8 +3032,9 @@ public class MainActivity extends Activity {
     private void refreshModeVisibility() {
         int p = currentModePos;
         boolean teamMode = (p == 0 || p == 1 || p == 4 || p == 5);
+        boolean poolMode = (p == 4 || p == 5 || p == 6);
         if (cardScreen != null) cardScreen.setVisibility(View.VISIBLE);
-        if (cardRound != null) cardRound.setVisibility(teamMode ? View.GONE : View.VISIBLE);
+        if (cardRound != null) cardRound.setVisibility((teamMode || p == 6) ? View.VISIBLE : View.GONE);
         if (cardDrink != null) cardDrink.setVisibility(teamMode ? View.VISIBLE : View.GONE);
         if (mvpCard != null) mvpCard.setVisibility(teamMode ? View.VISIBLE : View.GONE);
         if (supportBox != null) supportBox.setVisibility(p == 0 ? View.VISIBLE : View.GONE);
@@ -2547,16 +3043,19 @@ public class MainActivity extends Activity {
         if (rerollBox != null) rerollBox.setVisibility(p == 3 ? View.VISIBLE : View.GONE);
         if (poolSelfhostBox != null) poolSelfhostBox.setVisibility(p == 4 ? View.VISIBLE : View.GONE);
         if (poolSupportBox != null) poolSupportBox.setVisibility(p == 5 ? View.VISIBLE : View.GONE);
+        if (poolAutoBoxBox != null) poolAutoBoxBox.setVisibility(p == 6 ? View.VISIBLE : View.GONE);
+        if (dailyBox != null) dailyBox.setVisibility(p == 7 ? View.VISIBLE : View.GONE);
         if (raidTabsRow != null) raidTabsRow.setVisibility((p == 0 || p == 1) ? View.VISIBLE : View.GONE);
-        if (poolTabsRow != null) poolTabsRow.setVisibility((p == 4 || p == 5) ? View.VISIBLE : View.GONE);
+        if (poolTabsRow != null) poolTabsRow.setVisibility(poolMode ? View.VISIBLE : View.GONE);
         if (reconnectRow != null) reconnectRow.setVisibility((p == 0 || p == 1) ? View.VISIBLE : View.GONE);
-        if (modeTabsWrap != null) modeTabsWrap.setVisibility((p == 0 || p == 1 || p == 4 || p == 5) ? View.VISIBLE : View.GONE);
+        if (modeTabsWrap != null) modeTabsWrap.setVisibility((p == 0 || p == 1 || poolMode) ? View.VISIBLE : View.GONE);
         styleModeTabs();
     }
 
     private String modeTitleFor(int pos) {
         if (pos == 0 || pos == 1) return "团体战/共斗";
-        if (pos == 4 || pos == 5) return "无限池/降临战";
+        if (pos == 4 || pos == 5 || pos == 6) return "无限池/降临战";
+        if (pos == 7) return "自动日常";
         if (pos == 2) return "关卡连战";
         if (pos == 3) return "能力锻造";
         return FUNCTION_TILE_LABELS[0];
@@ -2566,7 +3065,8 @@ public class MainActivity extends Activity {
         if (pos == 0 || pos == 1) return 0;
         if (pos == 2) return 1;
         if (pos == 3) return 2;
-        if (pos == 4 || pos == 5) return 3;
+        if (pos == 4 || pos == 5 || pos == 6) return 3;
+        if (pos == 7) return 7;
         return -1;
     }
 
@@ -2629,6 +3129,17 @@ public class MainActivity extends Activity {
                     ? (nightMode ? Color.parseColor("#F4D08A") : Color.parseColor("#8A5A12"))
                     : (nightMode ? Color.parseColor("#CBD5E1") : Color.parseColor("#475569")));
             applyTabIcon(poolTabSupport, R.drawable.ic_valefor_pool_support, R.drawable.ic_valefor_pool_support_day);
+        }
+        if (poolTabBox != null) {
+            boolean sel = p == 6;
+            poolTabBox.setBackground(roundedBg(
+                    nightMode ? Color.parseColor(sel ? "#2A2417" : "#162238") : Color.parseColor(sel ? "#FFF6E5" : "#F8FAFC"),
+                    12, sel ? 2 : 1, Color.parseColor(sel ? "#D9AB5C"
+                            : (nightMode ? "#33455F" : "#DCE5F2"))));
+            poolTabBox.setTextColor(sel
+                    ? (nightMode ? Color.parseColor("#F4D08A") : Color.parseColor("#8A5A12"))
+                    : (nightMode ? Color.parseColor("#CBD5E1") : Color.parseColor("#475569")));
+            applyTabIcon(poolTabBox, R.drawable.ic_valefor_box, R.drawable.ic_valefor_box_day);
         }
     }
 
@@ -2814,6 +3325,45 @@ public class MainActivity extends Activity {
         updateRow.addView(checkUpdateBtn, culp);
         box.addView(updateRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout hotRow = new LinearLayout(this);
+        hotRow.setOrientation(LinearLayout.VERTICAL);
+        hotRow.setBackground(roundedBg(tSurface(), 16, 1, tSurfaceStroke()));
+        hotRow.setPadding(dp(14), dp(12), dp(14), dp(12));
+        TextView hotTitle = makeTv("脚本热更新", 12, tTextPrimary());
+        hotTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        hotRow.addView(hotTitle);
+        final TextView hotDesc = makeTv(hotUpdateStatusText(), 10, tTextSub());
+        hotDesc.setLineSpacing(0, 1.22f);
+        hotDesc.setPadding(0, dp(3), 0, dp(8));
+        hotRow.addView(hotDesc);
+        LinearLayout hotBtnRow = new LinearLayout(this);
+        hotBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        final Button hotUpdateBtn = makeSmallInspectBtn("检查热更新", true);
+        hotUpdateBtn.setTextSize(11);
+        hotUpdateBtn.setMinHeight(dp(36));
+        hotUpdateBtn.setMinimumHeight(dp(36));
+        hotUpdateBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { checkAndRunHotUpdate(hotUpdateBtn, hotDesc); }
+        });
+        LinearLayout.LayoutParams hublp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        hotBtnRow.addView(hotUpdateBtn, hublp);
+        final Button hotRollbackBtn = makeSmallInspectBtn("回滚脚本", false);
+        hotRollbackBtn.setTextSize(11);
+        hotRollbackBtn.setMinHeight(dp(36));
+        hotRollbackBtn.setMinimumHeight(dp(36));
+        hotRollbackBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { rollbackHotUpdate(hotDesc); }
+        });
+        LinearLayout.LayoutParams hrblp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        hrblp.setMargins(dp(8), 0, 0, 0);
+        hotBtnRow.addView(hotRollbackBtn, hrblp);
+        hotRow.addView(hotBtnRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams hotLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hotLp.setMargins(0, dp(8), 0, 0);
+        box.addView(hotRow, hotLp);
 
         TextView close = makeTv("关闭", 13, tTextSub());
         close.setGravity(Gravity.CENTER);
@@ -3279,6 +3829,104 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static final String[] DAILY_STEP_IDS = {
+            "expedition", "guild", "vip", "quiz", "ortoh", "practice", "shop", "raid", "mission"
+    };
+    private static final String[] DAILY_STEP_TITLES = {
+            "探索收菜 + 再次探索", "公会全部应援", "VIP 每日/每月奖励", "猜谜（每日一次）", "喂养欧特",
+            "每日练习室", "商店清理", "团体战支援（每日1只）", "任务领取全部"
+    };
+    private static final String[] DAILY_STEP_DESCS = {
+            "只读预检（常规/活动两类）；有可回收队伍才进探索页",
+            "只读预检；未完成才进公会页点「全部应援」",
+            "只读预检；每日/每月可领时才进 VIP 页领取",
+            "读取题目答案，只答当前一题并领奖",
+            "只读预检；未完成才进欧特页喂养/领取/续种",
+            "只读预检；未完成才进关卡TOP点每日一键跳过",
+            "只读预检；未完成才进商店买金币商品 + 免费原神石",
+            "只读预检每日任务；未完成打完 1 只 Boss 即停",
+            "反复「领取全部」直到置灰，含 50 原神石"
+    };
+
+    private LinearLayout buildPoolAutoBoxBox() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(0, dp(12), 0, 0);
+        TextView title = makeTv("自动抽 Box", 12, tTextPrimary());
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(title);
+        TextView tip = makeTv("沿用游戏内当前选定的目标道具与多箱设置，自动循环抽取；抽到多箱按钮不可用或抽签器不足一整箱时自动停止。\n只读取界面并调用按钮自身回调，不修改游戏数据；抽完不会自动转团体战支援。", 10, C_SUBTEXT);
+        tip.setLineSpacing(0, 1.25f);
+        tip.setPadding(0, dp(5), 0, 0);
+        box.addView(tip);
+        return box;
+    }
+
+    private LinearLayout buildDailyBox() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(0, dp(12), 0, 0);
+        SharedPreferences prefs = getSharedPreferences("butler_prefs", MODE_PRIVATE);
+
+        TextView title = makeTv("自动日常（默认全部开启）", 12, tTextPrimary());
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(title);
+        TextView tip = makeTv("关闭某个开关后，本次自动日常会跳过对应环节；开关状态自动保存。每一下点击都会等服务器或界面回应后再继续，不抢点。", 10, C_SUBTEXT);
+        tip.setLineSpacing(0, 1.22f);
+        tip.setPadding(0, dp(4), 0, dp(9));
+        box.addView(tip);
+
+        for (int i = 0; i < DAILY_STEP_IDS.length; i++) {
+            final String id = DAILY_STEP_IDS[i];
+            final LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(12), dp(10), dp(8), dp(10));
+            addThemeApplier(new Runnable() {
+                @Override public void run() {
+                    row.setBackground(roundedBg(tSurface(), 12, 1, tSurfaceStroke()));
+                }
+            });
+
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            TextView t = makeTv(DAILY_STEP_TITLES[i], 12, tTextPrimary());
+            t.setTypeface(Typeface.DEFAULT_BOLD);
+            col.addView(t);
+            TextView d = makeTv(DAILY_STEP_DESCS[i], 10, tTextSub());
+            d.setLineSpacing(0, 1.18f);
+            d.setPadding(0, dp(2), 0, 0);
+            col.addView(d);
+            row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            final android.widget.Switch sw = new android.widget.Switch(this);
+            boolean on = prefs.getBoolean("daily_step_" + id, true);
+            sw.setChecked(on);
+            sw.setShowText(false);
+            sw.setBackgroundColor(Color.TRANSPARENT);
+            sw.setPadding(0, 0, 0, 0);
+            applySwitchTheme(sw);
+            sw.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+                @Override public void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked) {
+                    playSwitchSound();
+                    getSharedPreferences("butler_prefs", MODE_PRIVATE).edit()
+                            .putBoolean("daily_step_" + id, isChecked).apply();
+                }
+            });
+            dailySwitches.put(id, sw);
+            LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            swLp.setMargins(dp(8), 0, 0, 0);
+            row.addView(sw, swLp);
+
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.setMargins(0, 0, 0, dp(7));
+            box.addView(row, rlp);
+        }
+        return box;
+    }
+
     private LinearLayout buildReconnectToggleRow() {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -3518,7 +4166,25 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void loadTeamFilterPrefs() {
+        SharedPreferences prefs = getSharedPreferences("butler_prefs", MODE_PRIVATE);
+        // 恢复团体战支援（含脚本筛选）与团体战自发的上次选择
+        supportManual = prefs.getBoolean("support_manual_filter", true);
+        String savedSupBossMask = prefs.getString("support_filter_bosses", "");
+        for (int i = 0; i < 12; i++) {
+            supBossOn[i] = savedSupBossMask.length() == 12 ? savedSupBossMask.charAt(i) == '1' : true;
+        }
+        String savedSupDiffMask = prefs.getString("support_filter_diffs", "");
+        for (int i = 0; i < 6; i++) {
+            supDiffOn[i] = savedSupDiffMask.length() == 6 ? savedSupDiffMask.charAt(i) == '1' : (i == 4 || i == 5);
+        }
+        selfBossSel[0] = Math.max(0, Math.min(11, prefs.getInt("selfhost_boss_idx", 0)));
+        selfDiffIdx = Math.max(0, Math.min(5, prefs.getInt("selfhost_diff_idx", 4)));
+        teamFilterPrefsLoaded = true;
+    }
+
     private void saveTeamFilterPrefs() {
+        if (!teamFilterPrefsLoaded) return;
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < 12; i++) sb.append(supBossOn[i] ? '1' : '0');
         StringBuilder sd = new StringBuilder();
@@ -3532,21 +4198,17 @@ public class MainActivity extends Activity {
                 .apply();
     }
 
+    @Override
+    protected void onPause() {
+        saveTeamFilterPrefs();
+        super.onPause();
+    }
+
     private LinearLayout buildSupportBox() {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(0, dp(12), 0, 0);
         final SharedPreferences prefs = getSharedPreferences("butler_prefs", MODE_PRIVATE);
-        // 恢复上次团体战支援筛选设置
-        supportManual = prefs.getBoolean("support_manual_filter", true);
-        String savedSupBossMask = prefs.getString("support_filter_bosses", "");
-        for (int i = 0; i < 12; i++) {
-            supBossOn[i] = savedSupBossMask.length() == 12 ? savedSupBossMask.charAt(i) == '1' : true;
-        }
-        String savedSupDiffMask = prefs.getString("support_filter_diffs", "");
-        for (int i = 0; i < 6; i++) {
-            supDiffOn[i] = savedSupDiffMask.length() == 6 ? savedSupDiffMask.charAt(i) == '1' : (i == 4 || i == 5);
-        }
         TextView methodLabel = makeTv("筛选方式", 10, C_SUBTEXT);
         methodLabel.setTypeface(Typeface.DEFAULT_BOLD);
         box.addView(methodLabel);
@@ -4380,6 +5042,20 @@ public class MainActivity extends Activity {
             if (table == null) return null;
             JSONObject d = rrData.optJSONObject(objType);
             boolean subtype = "subtype".equals(d.optString("_ui"));
+            if ("魂友".equals(objType) && "其他".equals(category)) {
+                JSONObject pref = table.optJSONObject("能力伤害上限提升");
+                JSONArray prefVals = pref == null ? null : pref.optJSONArray("values");
+                if (prefVals != null) {
+                    for (int i = 0; i < prefVals.length(); i++) {
+                        String val = String.valueOf(prefVals.opt(i));
+                        if ("9".equals(val) || "9.0".equals(val)) {
+                            String name = subtype ? "能力伤害上限提升"
+                                    : "能力伤害上限提升".replace("X", elem).replace("Y", weap);
+                            return name + "+" + prefVals.opt(i) + pref.optString("unit", "");
+                        }
+                    }
+                }
+            }
             Iterator<String> it = table.keys();
             if (!it.hasNext()) return null;
             String tmpl = it.next();
@@ -4396,12 +5072,16 @@ public class MainActivity extends Activity {
     }
 
     private void rrRefreshTargetFor(int i, boolean reset) {
+        rrRefreshTargetFor(i, reset, null);
+    }
+
+    private void rrRefreshTargetFor(int i, boolean reset, String catOverride) {
         if (rrTypeSp == null || rrTargetSp[i] == null) return;
         String objType = rrTypeSp.getSelectedItemPosition() == 1 ? "神器" : "魂友";
         String sub = spinnerText(rrSubSp, "物理");
         String elem = spinnerText(rrElemSp, "炎");
         String weap = spinnerText(rrWeapSp, "剑");
-        String cat = spinnerText(rrCatSp[i], "攻击");
+        String cat = catOverride != null ? catOverride : spinnerText(rrCatSp[i], "攻击");
         List<String> opts = rrTargetOptions(objType, sub, elem, weap, cat);
         if (opts.isEmpty()) opts.add("（无可用目标）");
         String prev = null;
@@ -4423,6 +5103,9 @@ public class MainActivity extends Activity {
         rrUpdating = true;
         try {
             boolean summon = rrTypeSp.getSelectedItemPosition() == 1;
+            String objType = summon ? "神器" : "魂友";
+            boolean enteredSoulFriend = !summon && !"魂友".equals(rrLastObjType);
+            rrLastObjType = objType;
             rrSubBox.setVisibility(summon ? View.GONE : View.VISIBLE);
             rrElemBox.setVisibility(summon ? View.VISIBLE : View.GONE);
             rrWeapBox.setVisibility(summon ? View.VISIBLE : View.GONE);
@@ -4430,8 +5113,11 @@ public class MainActivity extends Activity {
             for (int i = 0; i < 3; i++) {
                 int oldSel = Math.max(0, rrCatSp[i].getSelectedItemPosition());
                 rrCatSp[i].setAdapter(new SelectAdapter(cats));
-                rrCatSp[i].setSelection(oldSel);
-                rrRefreshTargetFor(i, resetTargets);
+                // 魂友默认词条类型「其他」、材料「银书」、目标「能力伤害上限提升+9%」
+                rrCatSp[i].setSelection(enteredSoulFriend ? 3 : Math.min(oldSel, cats.length - 1));
+                if (enteredSoulFriend) rrTierSp[i].setSelection(1);
+                rrRefreshTargetFor(i, resetTargets || enteredSoulFriend,
+                        enteredSoulFriend ? "其他" : null);
             }
             applyRerollSlotVisibility();
         } finally {
@@ -4720,7 +5406,7 @@ public class MainActivity extends Activity {
         updateServerTag();
 
         // 选择脚本：团体战/共斗、无限池/降临战、关卡连战、能力锻造
-        LinearLayout scriptGrid = buildFunctionGrid(new int[]{0, 3, 1, 2}, 2);
+        LinearLayout scriptGrid = buildFunctionGrid(new int[]{0, 3, 1, 2, 7}, 2);
         LinearLayout.LayoutParams scriptGridLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         scriptGridLp.setMargins(0, dp(10), 0, 0);
@@ -4804,28 +5490,40 @@ public class MainActivity extends Activity {
         poolTabsRow.setVisibility(View.GONE);
         poolTabSelfhost = makeChipBtn("无限池自发", 11);
         poolTabSupport = makeChipBtn("无限池支援", 11);
+        poolTabBox = makeChipBtn("自动抽Box", 11);
         poolTabSelfhost.setAllCaps(false);
         poolTabSupport.setAllCaps(false);
+        poolTabBox.setAllCaps(false);
         poolTabSelfhost.setGravity(Gravity.CENTER);
         poolTabSupport.setGravity(Gravity.CENTER);
+        poolTabBox.setGravity(Gravity.CENTER);
         poolTabSelfhost.setMinHeight(dp(42));
         poolTabSelfhost.setMinimumHeight(dp(42));
         poolTabSupport.setMinHeight(dp(42));
         poolTabSupport.setMinimumHeight(dp(42));
-        poolTabSelfhost.setPadding(dp(8), 0, dp(8), 0);
-        poolTabSupport.setPadding(dp(8), 0, dp(8), 0);
+        poolTabBox.setMinHeight(dp(42));
+        poolTabBox.setMinimumHeight(dp(42));
+        poolTabSelfhost.setPadding(dp(4), 0, dp(4), 0);
+        poolTabSupport.setPadding(dp(4), 0, dp(4), 0);
+        poolTabBox.setPadding(dp(4), 0, dp(4), 0);
         poolTabSelfhost.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { switchModeTab(4); }
         });
         poolTabSupport.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { switchModeTab(5); }
         });
+        poolTabBox.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { switchModeTab(6); }
+        });
         LinearLayout.LayoutParams ptl0 = new LinearLayout.LayoutParams(0, dp(42), 1f);
-        ptl0.setMargins(0, 0, dp(4), 0);
+        ptl0.setMargins(0, 0, dp(3), 0);
         LinearLayout.LayoutParams ptl1 = new LinearLayout.LayoutParams(0, dp(42), 1f);
-        ptl1.setMargins(dp(4), 0, 0, 0);
+        ptl1.setMargins(dp(3), 0, dp(3), 0);
+        LinearLayout.LayoutParams ptl2 = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        ptl2.setMargins(dp(3), 0, 0, 0);
         poolTabsRow.addView(poolTabSelfhost, ptl0);
         poolTabsRow.addView(poolTabSupport, ptl1);
+        poolTabsRow.addView(poolTabBox, ptl2);
         modeTabsWrap.addView(poolTabsRow);
 
         LinearLayout.LayoutParams tabsLp = new LinearLayout.LayoutParams(
@@ -4865,14 +5563,14 @@ public class MainActivity extends Activity {
         configLp.setMargins(0, dp(10), 0, 0);
         modePage.addView(configCard, configLp);
 
+        // 团体战支援 / 自主配置共用的筛选记忆
+        loadTeamFilterPrefs();
+
         // 团体战支援配置：玩家自行筛选 / 脚本筛选（带 BOSS 头像）
         supportBox = buildSupportBox();
         configCard.addView(supportBox);
 
         // 团体战自发配置：BOSS 头像单选 + 难度单选（不再用下拉框）
-        SharedPreferences selfPrefs = getSharedPreferences("butler_prefs", MODE_PRIVATE);
-        selfBossSel[0] = Math.max(0, Math.min(11, selfPrefs.getInt("selfhost_boss_idx", 0)));
-        selfDiffIdx = Math.max(0, Math.min(5, selfPrefs.getInt("selfhost_diff_idx", 4)));
         selfhostBox = new LinearLayout(this);
         selfhostBox.setOrientation(LinearLayout.VERTICAL);
         selfhostBox.setPadding(0, dp(12), 0, 0);
@@ -4938,6 +5636,12 @@ public class MainActivity extends Activity {
         poolSupportBox = buildPoolSupportBox();
         poolSupportBox.setVisibility(View.GONE);
         configCard.addView(poolSupportBox);
+        poolAutoBoxBox = buildPoolAutoBoxBox();
+        poolAutoBoxBox.setVisibility(View.GONE);
+        configCard.addView(poolAutoBoxBox);
+        dailyBox = buildDailyBox();
+        dailyBox.setVisibility(View.GONE);
+        configCard.addView(dailyBox);
 
         // 掉线重连：跟随团体战/共斗页面（支持、自发）
         reconnectRow = buildReconnectToggleRow();
@@ -5028,7 +5732,7 @@ public class MainActivity extends Activity {
         cacheProgress.setMinimumWidth(0);
         cacheProgress.setVisibility(View.GONE);
         LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(4));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(6));
         cpLp.setMargins(0, dp(6), 0, 0);
         cacheTextCol.addView(cacheProgress, cpLp);
         cacheCard.addView(cacheTextCol, new LinearLayout.LayoutParams(0,
@@ -5138,10 +5842,10 @@ public class MainActivity extends Activity {
     }
 
     private static final String[] FUNCTION_TILE_LABELS = {
-            "团体战/共斗", "关卡连战", "能力锻造", "无限池/降临战", "检视当前队伍", "账号管理", "游戏百科"
+            "团体战/共斗", "关卡连战", "能力锻造", "无限池/降临战", "检视当前队伍", "账号管理", "游戏百科", "自动日常"
     };
     private static final String[] FUNCTION_TILE_SUBS = {
-            "RAID / CO-OP", "QUEST LOOP", "ABILITY FORGE", "POOL / DESCENT", "TEAM INSPECT", "ACCOUNTS", "GAME WIKI"
+            "RAID / CO-OP", "QUEST LOOP", "ABILITY FORGE", "POOL / DESCENT", "TEAM INSPECT", "ACCOUNTS", "GAME WIKI", "DAILY AUTO"
     };
     private static final int[] FUNCTION_TILE_ICONS = {
             R.drawable.ic_valefor_raid,
@@ -5150,7 +5854,8 @@ public class MainActivity extends Activity {
             R.drawable.ic_valefor_pool,
             R.drawable.ic_valefor_inspect,
             R.drawable.ic_valefor_account,
-            R.drawable.ic_valefor_wiki
+            R.drawable.ic_valefor_wiki,
+            R.drawable.ic_valefor_daily
     };
     private static final int[] FUNCTION_TILE_ICONS_DAY = {
             R.drawable.ic_valefor_raid_day,
@@ -5159,7 +5864,8 @@ public class MainActivity extends Activity {
             R.drawable.ic_valefor_pool_day,
             R.drawable.ic_valefor_inspect_day,
             R.drawable.ic_valefor_account_day,
-            R.drawable.ic_valefor_wiki_day
+            R.drawable.ic_valefor_wiki_day,
+            R.drawable.ic_valefor_daily_day
     };
 
     private LinearLayout buildFunctionGrid(int[] ids, int columns) {
@@ -5235,12 +5941,14 @@ public class MainActivity extends Activity {
                 } else if (id == 2) {
                     openModePage(3);
                 } else if (id == 3) {
-                    int target = (currentModePos == 4 || currentModePos == 5) ? currentModePos : 4;
+                    int target = (currentModePos == 4 || currentModePos == 5 || currentModePos == 6) ? currentModePos : 4;
                     openModePage(target);
                 } else if (id == 4) {
                     openTeamInspectPage();
                 } else if (id == 6) {
                     openGameWikiPage();
+                } else if (id == 7) {
+                    openModePage(7);
                 } else {
                     openAccountManagerPage();
                 }
@@ -5281,7 +5989,7 @@ public class MainActivity extends Activity {
     }
 
     private void openModePage(int pos) {
-        if (pos < 0 || pos > 5) return;
+        if (pos < 0 || pos > 7) return;
         if (scriptRunning && pos != currentModePos) {
             Toast.makeText(this, "当前脚本运行中，请先停止再切换功能", Toast.LENGTH_SHORT).show();
             return;
@@ -5292,12 +6000,13 @@ public class MainActivity extends Activity {
         if (homeBlock != null) homeBlock.setVisibility(View.GONE);
         if (modePage != null) modePage.setVisibility(View.VISIBLE);
         if (panelScroll != null) panelScroll.scrollTo(0, 0);
+        scrollLogToBottom();
         updateHomeRunningBar();
         styleHomeTiles();
     }
 
     private void switchModeTab(int pos) {
-        if (pos < 0 || pos > 5) return;
+        if (pos < 0 || pos > 7) return;
         if (scriptRunning && pos != currentModePos) {
             Toast.makeText(this, "当前脚本运行中，请先停止再切换功能", Toast.LENGTH_SHORT).show();
             return;
@@ -5307,6 +6016,7 @@ public class MainActivity extends Activity {
         if (modePageTitle != null) modePageTitle.setText(modeTitleFor(pos));
         refreshModeVisibility();
         if (panelScroll != null) panelScroll.scrollTo(0, 0);
+        scrollLogToBottom();
         styleHomeTiles();
     }
 
@@ -5328,7 +6038,7 @@ public class MainActivity extends Activity {
         int modePos = currentModePos;
         try {
             JSONObject cfg = new JSONObject();
-            String mode;
+            String mode = "";
             if (modePos == 0) {
                 mode = "support";
                 cfg.put("manualFilter", supportManual);
@@ -5433,7 +6143,24 @@ public class MainActivity extends Activity {
                 cfg.put("lowRp", lowRp);
                 cfg.put("highRp", highRp);
                 cfg.put("fallbackExtra", poolSupFallback);
-            } else {
+            } else if (modePos == 6) {
+                mode = "auto_box";
+            } else if (modePos == 7) {
+                mode = "daily_auto";
+                JSONObject steps = new JSONObject();
+                int enabledCount = 0;
+                for (String id : DAILY_STEP_IDS) {
+                    android.widget.Switch sw = dailySwitches.get(id);
+                    boolean on = sw == null || sw.isChecked();
+                    steps.put(id, on);
+                    if (on) enabledCount++;
+                }
+                if (enabledCount == 0) {
+                    Toast.makeText(this, "自动日常至少需要开启一个环节", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                cfg.put("steps", steps);
+            } else if (modePos == 3) {
                 mode = "reroll";
                 if (!SERVER_INTL.equals(currentServer)) {
                     Toast.makeText(this, "能力锻造只支持台服 EROLABS（简体），请先点服务器标签切换", Toast.LENGTH_LONG).show();
@@ -5579,13 +6306,105 @@ public class MainActivity extends Activity {
         return String.format(Locale.US, "约 %.2f GB", gb);
     }
 
+    private void setCacheOptionsEnabled(boolean enabled) {
+        CacheOptionViews[] views = new CacheOptionViews[]{cacheRaidV, cacheAllV};
+        for (int i = 0; i < views.length; i++) {
+            CacheOptionViews v = views[i];
+            if (v == null || v.card == null) continue;
+            v.card.setEnabled(enabled);
+            v.card.setClickable(enabled);
+            v.card.setAlpha(enabled ? 1.0f : 0.55f);
+        }
+    }
+
+    private void setCacheDownloadBtnEnabled(boolean enabled) {
+        if (cacheDownloadBtn == null) return;
+        cacheDownloadBtn.setEnabled(enabled);
+        if (enabled) {
+            cacheDownloadBtn.setBackground(gradientPillBg(Color.parseColor("#3B82F6"), C_PRIMARY, Color.parseColor("#1D4ED8")));
+            cacheDownloadBtn.setTextColor(Color.WHITE);
+        } else {
+            int greyBg = nightMode ? Color.parseColor("#334155") : Color.parseColor("#E2E8F0");
+            cacheDownloadBtn.setBackground(roundedBg(greyBg, 22, 1, tSurfaceStroke()));
+            cacheDownloadBtn.setTextColor(nightMode ? Color.parseColor("#94A3B8") : Color.parseColor("#64748B"));
+        }
+        cacheDownloadBtn.setAlpha(1.0f);
+    }
+
+    private void finishCacheDialogRun(final String scope, final boolean ok, final String message) {
+        final String safeScope = "all".equals(scope) ? "all" : "raid";
+        cacheManifestPending = false;
+        cacheRunMessage = message;
+        cacheRunMessageScope = safeScope;
+        cacheRunMessageOk = ok;
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                setCacheOptionsEnabled(true);
+                if (cacheDialogProgress != null) {
+                    cacheDialogProgress.setIndeterminate(false);
+                    cacheDialogProgress.setVisibility(View.GONE);
+                }
+                if (cacheDialogCancelBtn != null) cacheDialogCancelBtn.setText("关闭");
+                if (cacheDialog != null) cacheDialog.setCancelable(true);
+                updateCacheDialogState();
+                updateCacheIdleUi(dirSize(assetCacheDir));
+            }
+        });
+    }
+
+    private void beginCacheDownload(final AlertDialog scopeDialog, final String scope) {
+        final String safeScope = "all".equals(scope) ? "all" : "raid";
+        final String cn = "all".equals(safeScope) ? "全量静态资源" : "战斗/RAID 核心资源";
+        cacheChosenScope = safeScope;
+        cacheRunMessage = null;
+        cacheRunMessageScope = null;
+        cacheRunMessageOk = false;
+        final int seq = ++cacheManifestSeq;
+        List<String> cachedUrls = "all".equals(safeScope) ? cacheUrlsAll : cacheUrlsRaid;
+        if (cachedUrls != null && !cachedUrls.isEmpty()) {
+            // 检查阶段已经拿到完整清单，直接开始下载，避免重复生成 5.8 万项清单。
+            cacheManifestPending = false;
+            startAssetPreload(cachedUrls, safeScope);
+            return;
+        }
+        cacheManifestPending = true;
+        setCacheOptionsEnabled(false);
+        if (cacheStatusTv != null) {
+            cacheStatusTv.setText("正在读取" + cn + "清单…");
+            cacheStatusTv.setTextColor(tTextSub());
+        }
+        if (cacheDialogProgress != null) {
+            cacheDialogProgress.setIndeterminate(true);
+            cacheDialogProgress.setVisibility(View.VISIBLE);
+        }
+        if (cacheDownloadBtn != null) {
+            setCacheDownloadBtnEnabled(false);
+            cacheDownloadBtn.setText("准备中…");
+        }
+        if (cacheDialogCancelBtn != null) cacheDialogCancelBtn.setText("后台运行");
+        if (scopeDialog != null) scopeDialog.setCancelable(false);
+        requestManifestPreload(safeScope);
+        ui.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (seq != cacheManifestSeq || !cacheManifestPending) return;
+                cacheManifestPending = false;
+                appendLog("ERR", "读取" + cn + "清单超时：脚本未响应");
+                finishCacheDialogRun(safeScope, false, "读取资源清单超时：请确认已进入游戏主页后重试");
+            }
+        }, "all".equals(safeScope) ? 20000 : 8000);
+    }
+
     private void updateCacheDialogState() {
+        if (cacheManifestPending || assetPreloadRunning) return;
         boolean isAll = "all".equals(cacheChosenScope);
         boolean done = isAll ? cacheDoneAll : cacheDoneRaid;
         boolean known = isAll ? cacheProbeKnownAll : cacheProbeKnownRaid;
         boolean complete = known && done;
         int missing = isAll ? cacheMissingAll : cacheMissingRaid;
         long missingBytes = isAll ? cacheMissingBytesAll : cacheMissingBytesRaid;
+        String scopeKey = isAll ? "all" : "raid";
+        boolean hasRunMessage = cacheRunMessage != null && cacheRunMessageScope != null
+                && cacheRunMessageScope.equals(scopeKey);
         if (cacheRaidV != null) {
             styleCacheOptionCard(cacheRaidV, !isAll);
             if (cacheRaidV.check != null) {
@@ -5598,9 +6417,20 @@ public class MainActivity extends Activity {
                 cacheAllV.check.setVisibility(cacheProbeKnownAll && cacheDoneAll ? View.VISIBLE : View.GONE);
             }
         }
+        if (cacheDialogProgress != null) {
+            cacheDialogProgress.setIndeterminate(false);
+            cacheDialogProgress.setVisibility(View.GONE);
+        }
         String err = isAll ? cacheProbeErrAll : cacheProbeErrRaid;
+        boolean probing = isAll ? cacheProbeAllRunning : cacheProbeRaidRunning;
+        boolean timedOut = isAll ? cacheProbeTimedOutAll : cacheProbeTimedOutRaid;
         if (cacheStatusTv != null) {
-            if (complete && err == null) {
+            if (hasRunMessage) {
+                cacheStatusTv.setText(cacheRunMessage);
+                cacheStatusTv.setTextColor(cacheRunMessageOk
+                        ? (nightMode ? Color.parseColor("#6EE7B7") : Color.parseColor("#047857"))
+                        : (nightMode ? Color.parseColor("#FCA5A5") : Color.parseColor("#B91C1C")));
+            } else if (complete && err == null) {
                 cacheStatusTv.setText("当前资源已下载完毕");
                 cacheStatusTv.setTextColor(nightMode ? Color.parseColor("#6EE7B7") : Color.parseColor("#047857"));
             } else if (known && missing >= 0) {
@@ -5612,10 +6442,16 @@ public class MainActivity extends Activity {
                     cacheStatusTv.setText("还有 " + missing + " 项未下载" + est + "，点击下方「下载」开始缓存");
                     cacheStatusTv.setTextColor(tTextSub());
                 }
+            } else if (known && missing < 0) {
+                cacheStatusTv.setText("上次下载未完成，点击「重试下载」");
+                cacheStatusTv.setTextColor(nightMode ? Color.parseColor("#FCA5A5") : Color.parseColor("#B91C1C"));
             } else if (err != null) {
                 cacheStatusTv.setText("检查失败：" + err);
                 cacheStatusTv.setTextColor(nightMode ? Color.parseColor("#FCA5A5") : Color.parseColor("#B91C1C"));
-            } else if (cacheProbeTimedOut) {
+            } else if (probing) {
+                cacheStatusTv.setText(isAll ? "正在检查全量资源状态（项目较多，需要几秒）…" : "正在检查资源状态…");
+                cacheStatusTv.setTextColor(tTextSub());
+            } else if (timedOut) {
                 cacheStatusTv.setText("检查超时：脚本未响应，请确认已进入游戏主页后重试");
                 cacheStatusTv.setTextColor(nightMode ? Color.parseColor("#FCA5A5") : Color.parseColor("#B91C1C"));
             } else {
@@ -5624,16 +6460,10 @@ public class MainActivity extends Activity {
             }
         }
         if (cacheDownloadBtn != null) {
-            cacheDownloadBtn.setEnabled(!complete);
-            if (complete) {
-                int greyBg = nightMode ? Color.parseColor("#334155") : Color.parseColor("#E2E8F0");
-                cacheDownloadBtn.setBackground(roundedBg(greyBg, 22, 1, tSurfaceStroke()));
-                cacheDownloadBtn.setTextColor(nightMode ? Color.parseColor("#94A3B8") : Color.parseColor("#64748B"));
-            } else {
-                cacheDownloadBtn.setBackground(gradientPillBg(Color.parseColor("#3B82F6"), C_PRIMARY, Color.parseColor("#1D4ED8")));
-                cacheDownloadBtn.setTextColor(Color.WHITE);
-            }
-            cacheDownloadBtn.setAlpha(1.0f);
+            setCacheDownloadBtnEnabled(!complete);
+            if (complete) cacheDownloadBtn.setText("已下载");
+            else if (hasRunMessage && !cacheRunMessageOk) cacheDownloadBtn.setText("重试下载");
+            else cacheDownloadBtn.setText("下载");
         }
     }
 
@@ -5649,22 +6479,40 @@ public class MainActivity extends Activity {
     }
 
     private void probeCacheStatus() {
+        requestCacheProbe("raid");
+    }
+
+    private void requestCacheProbe(final String scope) {
         if (web == null) return;
-        cacheProbeTimedOut = false;
-        // 走已验证可用的指令队列直达游戏脚本，避免顶层 relay 在中间 iframe 断链。
-        sendSilentCommand("cacheProbe", null);
+        final String safeScope = "all".equals(scope) ? "all" : "raid";
         final AlertDialog d = cacheDialog;
-        if (d == null) return;
+        if ("all".equals(safeScope)) {
+            if (cacheProbeKnownAll || cacheProbeAllRunning) return;
+            cacheProbeAllRunning = true;
+            cacheProbeTimedOutAll = false;
+        } else {
+            if (cacheProbeKnownRaid || cacheProbeRaidRunning) return;
+            cacheProbeRaidRunning = true;
+            cacheProbeTimedOutRaid = false;
+        }
+        // 走已验证可用的指令队列直达游戏脚本，避免顶层 relay 在中间 iframe 断链。
+        sendSilentCommand("cacheProbe", "{\"scope\":\"" + safeScope + "\"}");
+        updateCacheDialogState();
         ui.postDelayed(new Runnable() {
             @Override public void run() {
-                if (cacheDialog != d || !d.isShowing()) return;
-                boolean anyErr = cacheProbeErrRaid != null || cacheProbeErrAll != null;
-                if (!anyErr && (!cacheProbeKnownRaid || !cacheProbeKnownAll)) {
-                    cacheProbeTimedOut = true;
-                    updateCacheDialogState();
+                if (cacheDialog != d || d == null || !d.isShowing()) return;
+                if ("all".equals(safeScope)) {
+                    if (cacheProbeKnownAll || cacheProbeErrAll != null) return;
+                    cacheProbeAllRunning = false;
+                    cacheProbeTimedOutAll = true;
+                } else {
+                    if (cacheProbeKnownRaid || cacheProbeErrRaid != null) return;
+                    cacheProbeRaidRunning = false;
+                    cacheProbeTimedOutRaid = true;
                 }
+                updateCacheDialogState();
             }
-        }, 4000);
+        }, "all".equals(safeScope) ? 15000 : 5000);
     }
 
     private void showCacheScopeDialog() {
@@ -5674,6 +6522,10 @@ public class MainActivity extends Activity {
         }
         final AlertDialog[] holder = new AlertDialog[1];
         cacheChosenScope = "raid";
+        cacheManifestPending = false;
+        cacheRunMessage = null;
+        cacheRunMessageScope = null;
+        cacheRunMessageOk = false;
         cacheProbeKnownRaid = false;
         cacheProbeKnownAll = false;
         cacheMissingRaid = -1;
@@ -5683,6 +6535,12 @@ public class MainActivity extends Activity {
         cacheProbeErrRaid = null;
         cacheProbeErrAll = null;
         cacheProbeTimedOut = false;
+        cacheProbeTimedOutRaid = false;
+        cacheProbeTimedOutAll = false;
+        cacheProbeRaidRunning = false;
+        cacheProbeAllRunning = false;
+        cacheUrlsRaid = null;
+        cacheUrlsAll = null;
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setBackground(roundedBg(tPanelBg(), 20, 0, Color.TRANSPARENT));
@@ -5718,6 +6576,7 @@ public class MainActivity extends Activity {
                 new View.OnClickListener() {
                     @Override public void onClick(View v) {
                         cacheChosenScope = "all";
+                        if (!cacheProbeKnownAll && !cacheProbeAllRunning) requestCacheProbe("all");
                         updateCacheDialogState();
                     }
                 });
@@ -5728,9 +6587,25 @@ public class MainActivity extends Activity {
         cacheStatusTv.setPadding(dp(2), dp(10), dp(2), 0);
         box.addView(cacheStatusTv);
 
+        cacheDialogProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        cacheDialogProgress.setMax(100);
+        cacheDialogProgress.setProgress(0);
+        cacheDialogProgress.setProgressTintList(ColorStateList.valueOf(nightMode ? Color.parseColor("#60A5FA") : C_PRIMARY));
+        cacheDialogProgress.setProgressBackgroundTintList(ColorStateList.valueOf(
+                nightMode ? Color.parseColor("#334155") : Color.parseColor("#DBEAFE")));
+        cacheDialogProgress.setPadding(0, 0, 0, 0);
+        cacheDialogProgress.setMinimumHeight(0);
+        cacheDialogProgress.setMinimumWidth(0);
+        cacheDialogProgress.setVisibility(View.GONE);
+        LinearLayout.LayoutParams dpp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(8));
+        dpp.setMargins(0, dp(8), 0, 0);
+        box.addView(cacheDialogProgress, dpp);
+
         LinearLayout btnRow = new LinearLayout(this);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
         Button cancel = makeGhostBtn("取消");
+        cacheDialogCancelBtn = cancel;
         cancel.setBackground(ghostPillBg());
         cancel.setTextColor(nightMode ? Color.parseColor("#E2E8F0") : Color.parseColor("#475569"));
         cancel.setTextSize(13);
@@ -5762,6 +6637,8 @@ public class MainActivity extends Activity {
                 if (cacheDialog == dialog) {
                     cacheDialog = null;
                     cacheDownloadBtn = null;
+                    cacheDialogCancelBtn = null;
+                    cacheDialogProgress = null;
                     cacheStatusTv = null;
                     cacheRaidV = null;
                     cacheAllV = null;
@@ -5769,7 +6646,14 @@ public class MainActivity extends Activity {
             }
         });
         cancel.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { dialog.dismiss(); }
+            @Override public void onClick(View v) {
+                if (cacheManifestPending || assetPreloadRunning) {
+                    dialog.dismiss();
+                    Toast.makeText(MainActivity.this, "下载已转入后台，可在设置页查看进度", Toast.LENGTH_SHORT).show();
+                } else {
+                    dialog.dismiss();
+                }
+            }
         });
         download.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -5844,8 +6728,7 @@ public class MainActivity extends Activity {
             return;
         }
         if (isOnWifi()) {
-            scopeDialog.dismiss();
-            requestManifestPreload(scope);
+            beginCacheDownload(scopeDialog, scope);
             return;
         }
         new AlertDialog.Builder(this)
@@ -5853,8 +6736,7 @@ public class MainActivity extends Activity {
                 .setMessage("当前没有连接WiFi，使用手机流量下载将会消耗大量流量。您确定吗？")
                 .setPositiveButton("是", new android.content.DialogInterface.OnClickListener() {
                     @Override public void onClick(android.content.DialogInterface d, int which) {
-                        scopeDialog.dismiss();
-                        requestManifestPreload(scope);
+                        beginCacheDownload(scopeDialog, scope);
                     }
                 })
                 .setNegativeButton("否", null)
@@ -5952,24 +6834,41 @@ public class MainActivity extends Activity {
             @Override public void run() {
                 if (cacheTitleTv != null) {
                     cacheTitleTv.setText("正在缓存" + (isAll ? "全量资源" : "战斗资源"));
-                    cacheSubTv.setText("0 / " + totalCount + " · 准备中…");
+                    cacheSubTv.setText("0 / " + totalCount + " · 正在下载…");
                     cacheProgress.setMax(totalCount);
                     cacheProgress.setProgress(0);
                     cacheProgress.setVisibility(View.VISIBLE);
                 }
+                if (cacheDialogProgress != null) {
+                    cacheDialogProgress.setIndeterminate(false);
+                    cacheDialogProgress.setMax(totalCount);
+                    cacheDialogProgress.setProgress(0);
+                    cacheDialogProgress.setVisibility(View.VISIBLE);
+                }
+                if (cacheStatusTv != null) {
+                    cacheStatusTv.setText("正在下载" + scopeLabel + "：0 / " + totalCount);
+                    cacheStatusTv.setTextColor(tTextSub());
+                }
+                if (cacheDownloadBtn != null) {
+                    setCacheDownloadBtnEnabled(false);
+                    cacheDownloadBtn.setText("下载中…");
+                }
+                if (cacheDialogCancelBtn != null) cacheDialogCancelBtn.setText("后台运行");
+                if (cacheDialog != null) cacheDialog.setCancelable(false);
             }
         });
         cacheExecutor.execute(new Runnable() {
             @Override public void run() {
-                final int workers = Math.min(3, Math.max(1, totalCount));
+                // 12 并发：双服助手原生预下载为 4，葛卜出击游戏加载器默认 6、加速时 16。
+                final int workers = Math.min(12, Math.max(1, totalCount));
                 ExecutorService pool = Executors.newFixedThreadPool(workers);
                 final AtomicInteger done = new AtomicInteger(0);
                 final AtomicInteger ok = new AtomicInteger(0);
                 final AtomicInteger skip = new AtomicInteger(0);
                 final AtomicInteger fail = new AtomicInteger(0);
                 final AtomicLong totalSize = new AtomicLong(dirSize(assetCacheDir));
-                final AtomicInteger lastUiDone = new AtomicInteger(-1);
-                final int step = Math.max(1, totalCount / 40);
+                final AtomicLong lastUiAt = new AtomicLong(0);
+                final AtomicReference<String> firstError = new AtomicReference<>(null);
                 for (int i = 0; i < totalCount; i++) {
                     final String u = urls.get(i);
                     pool.execute(new Runnable() {
@@ -5980,7 +6879,7 @@ public class MainActivity extends Activity {
                                 if (dest.exists() && dest.length() > 0) {
                                     skip.incrementAndGet();
                                 } else {
-                                    long n = downloadToCache(u, referer, dest, MAX_SINGLE_ASSET_BYTES);
+                                    long n = downloadToCache(u, referer, dest, MAX_SINGLE_ASSET_BYTES, firstError);
                                     if (n > 0) {
                                         totalSize.addAndGet(n);
                                         ok.incrementAndGet();
@@ -5990,9 +6889,11 @@ public class MainActivity extends Activity {
                                 }
                             } finally {
                                 final int d = done.incrementAndGet();
-                                if (d == totalCount || d % step == 0) {
-                                    int last = lastUiDone.get();
-                                    if (d > last && lastUiDone.compareAndSet(last, d)) {
+                                long now = System.currentTimeMillis();
+                                long last = lastUiAt.get();
+                                // 按时间而不是按固定条数刷新，避免 5.8 万项时很久都停在 0 / 58808。
+                                if (d == totalCount || now - last >= 700) {
+                                    if (lastUiAt.compareAndSet(last, now)) {
                                         final long cachedSoFar = totalSize.get();
                                         runOnUiThread(new Runnable() {
                                             @Override public void run() {
@@ -6000,6 +6901,15 @@ public class MainActivity extends Activity {
                                                     cacheProgress.setMax(totalCount);
                                                     cacheProgress.setProgress(d);
                                                     cacheSubTv.setText(d + " / " + totalCount
+                                                            + " · 已缓存 " + formatBytes(cachedSoFar));
+                                                }
+                                                if (cacheDialogProgress != null) {
+                                                    cacheDialogProgress.setMax(totalCount);
+                                                    cacheDialogProgress.setProgress(d);
+                                                }
+                                                if (cacheStatusTv != null) {
+                                                    cacheStatusTv.setText("正在下载" + scopeLabel + "："
+                                                            + d + " / " + totalCount
                                                             + " · 已缓存 " + formatBytes(cachedSoFar));
                                                 }
                                             }
@@ -6015,23 +6925,29 @@ public class MainActivity extends Activity {
                 final long cached = dirSize(assetCacheDir);
                 final int okF = ok.get(), skipF = skip.get(), failF = fail.get();
                 final boolean stopped = assetPreloadStopRequested;
+                final String firstErr = firstError.get();
                 assetPreloadRunning = false;
                 assetPreloadStopRequested = false;
                 if (stopped) {
                     appendLog("WARN", "资源缓存已停止：新增 " + okF + " 项，本地共占用 " + formatBytes(cached));
                     markCacheDone(scope, false);
+                    finishCacheDialogRun(scope, false,
+                            "下载已停止：新增 " + okF + " 项，本地共占用 " + formatBytes(cached));
                 } else {
                     appendLog("OK", "资源缓存完成（" + scopeLabel + "）：新增 " + okF
                             + "，已有 " + skipF + "，失败 " + failF + "，共占用 " + formatBytes(cached));
-                    appendLog("INFO", "点右上角刷新图标后，游戏会优先读取本地缓存");
-                    markCacheDone(scope, failF == 0);
-                }
-                runOnUiThread(new Runnable() {
-                    @Override public void run() {
-                        if (cacheTitleTv != null) cacheProgress.setVisibility(View.GONE);
-                        updateCacheIdleUi(cached);
+                    if (failF > 0 && firstErr != null && !firstErr.isEmpty()) {
+                        appendLog("WARN", "首个下载失败原因：" + firstErr);
                     }
-                });
+                    appendLog("INFO", "点右上角刷新图标后，游戏会优先读取本地缓存");
+                    boolean okAll = failF == 0;
+                    markCacheDone(scope, okAll);
+                    String summary = okAll
+                            ? ("下载完成：新增 " + okF + " 项，已有 " + skipF + " 项，共占用 " + formatBytes(cached))
+                            : ("下载未完成：新增 " + okF + " 项，失败 " + failF + " 项"
+                            + (firstErr != null && !firstErr.isEmpty() ? "（" + firstErr + "）" : ""));
+                    finishCacheDialogRun(scope, okAll, summary);
+                }
             }
         });
     }
@@ -9084,28 +10000,72 @@ public class MainActivity extends Activity {
         }
     }
 
-    private long downloadToCache(String url, String referer, File dest, long remaining) {
+    private static void setFirstCacheError(AtomicReference<String> ref, String msg) {
+        if (ref != null && msg != null && !msg.isEmpty()) ref.compareAndSet(null, msg);
+    }
+
+    private HttpURLConnection openCacheConnection(String url, String referer,
+                                                  AtomicReference<String> errOut) {
+        String current = url;
+        for (int depth = 0; depth < 6; depth++) {
+            HttpURLConnection conn = null;
+            try {
+                URL u = new URL(current);
+                conn = (HttpURLConnection) u.openConnection();
+                conn.setConnectTimeout(12000);
+                conn.setReadTimeout(25000);
+                // Android 的 HttpURLConnection 不跟随 http/https 跨协议跳转，这里手动跟。
+                conn.setInstanceFollowRedirects(false);
+                conn.setRequestMethod("GET");
+                conn.setRequestProperty("User-Agent", DESKTOP_UA);
+                conn.setRequestProperty("Accept", "*/*");
+                conn.setRequestProperty("Accept-Encoding", "identity");
+                if (referer != null && !referer.isEmpty()) {
+                    conn.setRequestProperty("Referer", referer);
+                }
+                String cookie = CookieManager.getInstance().getCookie(current);
+                if (cookie != null && !cookie.isEmpty()) conn.setRequestProperty("Cookie", cookie);
+                int status = conn.getResponseCode();
+                if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    if (loc == null || loc.trim().isEmpty()) {
+                        setFirstCacheError(errOut, "重定向地址为空");
+                        return null;
+                    }
+                    current = new URL(u, loc.trim()).toString();
+                    continue;
+                }
+                if (status != 200 && status != 206) {
+                    setFirstCacheError(errOut, "HTTP " + status);
+                    conn.disconnect();
+                    return null;
+                }
+                return conn;
+            } catch (Exception e) {
+                String m = e.getClass().getSimpleName();
+                if (e.getMessage() != null && !e.getMessage().isEmpty()) m += ": " + e.getMessage();
+                setFirstCacheError(errOut, m);
+                if (conn != null) conn.disconnect();
+                return null;
+            }
+        }
+        setFirstCacheError(errOut, "重定向次数过多");
+        return null;
+    }
+
+    private long downloadToCache(String url, String referer, File dest, long remaining,
+                                 AtomicReference<String> errOut) {
         HttpURLConnection conn = null;
         File part = new File(dest.getAbsolutePath() + ".part");
         try {
-            URL u = new URL(url);
-            conn = (HttpURLConnection) u.openConnection();
-            conn.setConnectTimeout(12000);
-            conn.setReadTimeout(25000);
-            conn.setInstanceFollowRedirects(true);
-            conn.setRequestMethod("GET");
-            conn.setRequestProperty("User-Agent", DESKTOP_UA);
-            conn.setRequestProperty("Accept", "*/*");
-            conn.setRequestProperty("Accept-Encoding", "identity");
-            if (referer != null && !referer.isEmpty()) {
-                conn.setRequestProperty("Referer", referer);
-            }
-            String cookie = CookieManager.getInstance().getCookie(url);
-            if (cookie != null && !cookie.isEmpty()) conn.setRequestProperty("Cookie", cookie);
-            int status = conn.getResponseCode();
-            if (status != 200) return -1;
+            conn = openCacheConnection(url, referer, errOut);
+            if (conn == null) return -1;
             long len = conn.getContentLengthLong();
-            if (len > remaining) return -1;
+            if (len > remaining || len > MAX_SINGLE_ASSET_BYTES) {
+                setFirstCacheError(errOut, "文件过大（" + formatBytes(len) + "）");
+                return -1;
+            }
             InputStream raw = conn.getInputStream();
             InputStream in = raw;
             String enc = conn.getContentEncoding();
@@ -9133,16 +10093,23 @@ public class MainActivity extends Activity {
             }
             if (total <= 0) {
                 part.delete();
+                setFirstCacheError(errOut, "下载内容为空");
                 return -1;
             }
             if (dest.exists()) dest.delete();
             if (!part.renameTo(dest)) {
                 part.delete();
+                setFirstCacheError(errOut, "写入缓存文件失败");
                 return -1;
             }
             return dest.exists() ? dest.length() : -1;
         } catch (Exception e) {
             try { part.delete(); } catch (Exception ignored) {}
+            if (!assetPreloadStopRequested) {
+                String m = e.getMessage() != null && !e.getMessage().isEmpty()
+                        ? e.getMessage() : e.getClass().getSimpleName();
+                setFirstCacheError(errOut, m);
+            }
             return -1;
         } finally {
             if (conn != null) conn.disconnect();
@@ -9201,8 +10168,29 @@ public class MainActivity extends Activity {
         return n;
     }
 
+    private void scrollLogToBottom() {
+        if (logScroll == null || logText == null) return;
+        final Runnable r = new Runnable() {
+            @Override public void run() {
+                if (logScroll == null || logText == null) return;
+                int viewH = logScroll.getHeight() - logScroll.getPaddingTop() - logScroll.getPaddingBottom();
+                int target = Math.max(0, logText.getHeight() - Math.max(0, viewH));
+                logScroll.scrollTo(0, target);
+            }
+        };
+        logScroll.post(r);
+        logScroll.postDelayed(r, 80);
+        logScroll.postDelayed(r, 220);
+    }
+
     private void appendLog(final String level, final String msg) {
         if (isNoiseLog(msg)) return;
+        if (debuggable) {
+            String lv = level == null ? "INFO" : level.toUpperCase(Locale.ROOT);
+            if ("ERR".equals(lv)) Log.e("ValeforButler", "[" + lv + "] " + msg);
+            else if ("WARN".equals(lv)) Log.w("ValeforButler", "[" + lv + "] " + msg);
+            else Log.i("ValeforButler", "[" + lv + "] " + msg);
+        }
         Runnable r = new Runnable() {
             @Override public void run() {
                 if (logText == null || logScroll == null) return;
@@ -9226,9 +10214,7 @@ public class MainActivity extends Activity {
                     logText.setText(c.subSequence(nl + 1, c.length()));
                     logLineCount--;
                 }
-                logScroll.post(new Runnable() {
-                    @Override public void run() { logScroll.fullScroll(View.FOCUS_DOWN); }
-                });
+                scrollLogToBottom();
             }
         };
         if (Looper.myLooper() == Looper.getMainLooper()) r.run();

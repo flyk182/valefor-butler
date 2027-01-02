@@ -794,9 +794,11 @@
       if (!pop) return 'no_popup';
       return questBtnTap(pop, 'SortieButton');
     },
-    tapLootToRaid: function() {
-      // 获得道具页的「前往团体战 >>」按钮：文字可能拆成多个 Label，或带 >> 后缀，
+    tapLootToRaid: function(preferHomeRaid) {
+      // 获得道具页的返回按钮：文字可能拆成多个 Label，或带 >> 后缀，
       // 因此按按钮子树拼接后的文字匹配，再点按钮节点本身。
+      // preferHomeRaid=true：常驻团体战，只认「前往团体战一览」；
+      // false：无限池，只认「前往团体战」（日服「団体戦へ」归这一侧）。
       const s = scene();
       if (!s) return 'no_scene';
       let hit = null;
@@ -805,7 +807,10 @@
         if (!compOf(n, 'CommonButton') && !compOf(n, 'LabelButton')) return false;
         const whole = collectLabels(n, true).join('').replace(/\s+/g, '');
         if (/召唤|召喚/.test(whole)) return false;
-        if (/^(?:前往团体战|前往團體戰|前往团体战一览|前往團體戰一覽|団体戦へ)(?:>>|››|»)?$/.test(whole)) {
+        const re = preferHomeRaid
+          ? /^(?:前往团体战一览|前往團體戰一覽)(?:>>|››|»)?$/
+          : /^(?:前往团体战|前往團體戰|団体戦へ)(?:>>|››|»)?$/;
+        if (re.test(whole)) {
           hit = n;
           return true;
         }
@@ -831,6 +836,7 @@
         const ip = findActive('InformationPopup');
         return infoPopupKind(ip) === 'reward_warn' ? 'reward_warn' : 'info';
       }
+      if (findActive('BattleResumePopup')) return 'resume';
       if (findActive('ApRecoveryCountSelectPopup') || /持有AP/.test(txt)) return 'ap_qty';
       if (findActive('ApRecoveryPopup') ||
           /请选择用于回复的道具|請選擇用於回復的道具|回復に使うアイテム/.test(txt)) return 'ap_popup';
@@ -1222,6 +1228,44 @@
         return 'no_item_button';
       }
       await sleep(120);
+      const joinBtn = findChildPath(raid, 'RaidAppearOverviewLayer/DetailContent/Join/JoinButton');
+      if (!joinBtn) return 'no_join_button';
+      const cb = compOf(joinBtn, 'CommonButton');
+      if (cb && cb._N$interactable === false) return 'join_disabled';
+      if (tapCommon(joinBtn)) return 'ok';
+      return tapAny(joinBtn);
+    },
+    tapOwnJoinedRoom: async function() {
+      // 掉线重连后回到救援列表时，自己仍在战斗中的房间会标「参戦中」，
+      // 数据里通常是 isEntry=true（普通选房会被排除）。此时应点它并点「参战」回到原战斗，
+      // 而不是刷新列表去找新房。
+      const raid = findActive('RaidAppearWindow');
+      if (!raid) return 'no_raid';
+      const layout = findChildPath(raid, 'RaidAppearListLayer/ScrollList/Mask/Layout');
+      if (!layout || !layout.children) return 'no_list';
+      let target = null;
+      for (const it of layout.children) {
+        if (!it || !it.activeInHierarchy) continue;
+        const c = compOf(it, 'EventRaidRescueListItem') || compOf(it, 'RaidRescueListItem');
+        const d = c && c._data;
+        let own = !!(d && d.isEntry);
+        if (!own) {
+          try {
+            const txt = collectLabels(it, true).join('').replace(/\s+/g, '');
+            if (/参戦中|参战中|參戰中|參加中|参加中/.test(txt)) own = true;
+          } catch (e) {}
+        }
+        if (!own) continue;
+        target = (c && c.button) ? c : (compOf(it, 'RaidRescueListItem') || compOf(it, 'EventRaidRescueListItem'));
+        if (target) break;
+      }
+      if (!target) return 'no_entry';
+      if (target.button && typeof target.button.getTapEventFunc === 'function') {
+        target.button.getTapEventFunc()();
+      } else {
+        return 'no_item_button';
+      }
+      await sleep(150);
       const joinBtn = findChildPath(raid, 'RaidAppearOverviewLayer/DetailContent/Join/JoinButton');
       if (!joinBtn) return 'no_join_button';
       const cb = compOf(joinBtn, 'CommonButton');
