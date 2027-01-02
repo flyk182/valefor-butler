@@ -30,11 +30,11 @@ $Keystore = Join-Path $PSScriptRoot 'valefor-butler.keystore'
 $BaseApk = Join-Path $Build 'base.apk'
 $AlignedApk = Join-Path $Build 'aligned.apk'
 if ($DebugBuild) {
-    $VersionName = '0.11.2-debug'
-    $VersionCode = '56'
+    $VersionName = '0.11.3-debug'
+    $VersionCode = '57'
 } else {
-    $VersionName = '0.11.2'
-    $VersionCode = '56'
+    $VersionName = '0.11.3'
+    $VersionCode = '57'
 }
 $OutApk = Join-Path $ProjectRoot ("ValeforButler-{0}.apk" -f $VersionName)
 

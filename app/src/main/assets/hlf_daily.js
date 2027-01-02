@@ -346,14 +346,14 @@
 
   // ---------------- 执行器 ----------------
   var STEP_DEFS = [
-    { id: 'expedition', title: '探索收菜+再次探索', desc: '只读预检（常规/活动两类）；有可回收队伍才进探索页' },
-    { id: 'guild', title: '公会全部应援', desc: '只读预检；未完成才进公会页点「全部应援」' },
-    { id: 'vip', title: 'VIP 每日/每月奖励', desc: '只读预检；每日/每月可领时才进 VIP 页领取' },
+    { id: 'expedition', title: '探索收菜+再次探索', desc: '常规/活动探索有可回收队伍时才进入' },
+    { id: 'guild', title: '公会全部应援', desc: '未完成才进公会页点「全部应援」' },
+    { id: 'vip', title: 'VIP 每日/每月奖励', desc: '每日/每月可领时才进 VIP 页领取' },
     { id: 'quiz', title: '猜谜（每日一次）', desc: '读取题目答案，点正确选项并领奖' },
-    { id: 'ortoh', title: '喂养欧特', desc: '只读预检；未完成才进欧特页喂养/领取/续种' },
-    { id: 'practice', title: '每日练习室', desc: '只读预检；未完成才进关卡TOP点每日一键跳过' },
-    { id: 'shop', title: '商店清理', desc: '只读预检；未完成才进商店买金币商品 + 免费原神石' },
-    { id: 'raid', title: '团体战支援（每日1只）', desc: '只读预检每日任务；未完成打完 1 只 Boss 即停' },
+    { id: 'ortoh', title: '喂养欧特', desc: '未完成才进欧特页喂养/领取/续种' },
+    { id: 'practice', title: '每日练习室', desc: '未完成才进关卡TOP点每日一键跳过' },
+    { id: 'shop', title: '商店清理', desc: '未完成才进商店买金币商品 + 免费原神石' },
+    { id: 'raid', title: '团体战支援（每日1只）', desc: '每日任务未完成时打完 1 只 Boss 即停' },
     { id: 'mission', title: '任务领取全部', desc: '反复「领取全部」直到置灰，含 50 原神石' }
   ];
 
